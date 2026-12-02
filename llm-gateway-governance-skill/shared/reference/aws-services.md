@@ -1,16 +1,16 @@
 # AWS Services & Model Catalog
 
-> ⚠️ **Model IDs, regional availability, and prices are volatile.** Always verify with **AWS Knowledge MCP** (`aws___search_documentation`, `aws___get_regional_availability`) at Discovery/Design time before emitting `lib/config/constants.ts`. Treat the values below as the *shape* of the catalog, not a frozen source of truth.
+> ⚠️ **Check release and account availability at Design time.** The catalog below is a dated starting point for new gateways; existing client aliases and team permissions are explicit migration choices.
 
 ## Core services used
 
 | Service | Role in this solution | Notes |
 |---|---|---|
-| **Amazon Bedrock** | Claude model invocation (bedrock-runtime) | SigV4 via ECS Task Role; Guardrail-compatible. Backend IDs are `global.`-prefixed inference profiles (verify via `aws bedrock list-inference-profiles` — **not** `us.`). |
-| **Amazon Bedrock (Mantle)** | OpenAI-family (GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4) via the Responses route (`bedrock_mantle/`) | **Bearer-token auth** — a short-term Bedrock API key is minted at runtime from the Task Role via `aws-bedrock-token-generator` into env **`BEDROCK_MANTLE_API_KEY`** (never `AWS_BEARER_TOKEN_BEDROCK` — boto3-reserved, breaks Claude); the v1.98.0 Bearer-less SigV4 fallback is upstream-disputed (#31475) and bypassed by a present Bearer. **Not** Guardrail-compatible. Pinned to **us-east-1** (all offered tiers in-region there) → reached over cross-region VPC peering. Pin via `aws_region_name=us-east-1` + env `BEDROCK_MANTLE_REGION` + `BEDROCK_MANTLE_API_BASE` (NOT `MANTLE_REGION`). AWS Marketplace offering (auto-subscribe). IAM on `project/*`, not `foundation-model`. |
+| **Amazon Bedrock** | Claude model invocation (bedrock-runtime) | SigV4 via ECS Task Role; Guardrail-compatible. Resolve the profile in the source region, respecting the deployment's data residency policy. |
+| **Amazon Bedrock (Mantle)** | GPT via the native Responses route (`bedrock_mantle/`) | Runtime-minted Bearer in `BEDROCK_MANTLE_API_KEY`. This gateway reaches us-east-1 over private peering. The Claude Bedrock Guardrail does not apply. |
 | **Amazon Bedrock Guardrails** | Content filter + denied topics + PII | Referenced by LiteLLM by `guardrailIdentifier` + `guardrailVersion`. Claude only. |
 | **Amazon Bedrock AgentCore — Gateway + Web Search Tool** | Managed web search for agents | A `AWS::BedrockAgentCore::Gateway` (MCP, **AWS_IAM** inbound) + `GatewayTarget` with the built-in `web-search` connector. LiteLLM calls it cross-region via SigV4 (`aws_service_name: bedrock-agentcore`, `InvokeGateway`). **us-east-1 GA.** Replaces self-hosted Tavily. See `shared/patterns/agentcore-websearch.md`. |
-| **AWS Marketplace** | Mantle (GPT-5.x) model subscription | Task Role `aws-marketplace:Subscribe` → first call auto-subscribes (transient 5xx during ~1-min setup). |
+| **AWS Marketplace** | Mantle (GPT) model subscription | Task Role `aws-marketplace:Subscribe` → first call auto-subscribes (transient 5xx during ~1-min setup). |
 | **ECS Fargate (ARM64/Graviton)** | Runs LiteLLM proxy (and Langfuse) | `runtimePlatform.cpuArchitecture = ARM64`; circuit breaker + health checks. |
 | **Application Load Balancer (edge + internal)** | The **edge** for developer traffic + an internal path for the Token Service | TLS per `config.litellm.certMode`: `acm` = a **public, internet-facing ALB** on HTTPS:443; `http` = a **public, internet-facing ALB** on HTTP:80 (plaintext, PoC-only). In both modes SG ingress is restricted to `litellm.albIngressCidrs`. A separate **internal ALB (HTTP:4000)** always exists for the Token Service (SSM URL unchanged). `idleTimeout` = `config.litellm.albIdleTimeoutSeconds` (default 900s, **max 4000s**) governs long completions — no more 120s CloudFront ceiling. Langfuse (acm only) gets its own public ALB. |
 | **AWS Certificate Manager (regional)** | TLS cert for the public ALB | `acm`: a **regional** public cert in `config.awsRegion` (existing ARN or Route53 DNS-issued) — **not** a us-east-1 CloudFront cert. Auto-renews. `http` uses no cert at all. |
@@ -27,16 +27,30 @@
 | **VPC Endpoints** | Gateway (S3, DynamoDB) + Interface (bedrock-runtime, secrets, ssm, ecr, ecr-docker, logs, bedrock-agentcore) in the gateway VPC; `bedrock-mantle` interface endpoint in the us-east-1 peer VPC | Keep traffic off the public internet. |
 | **IAM Identity Center (SSO)** | Identity source (`org-sso` only) | Organization-instance only: the `AWSReservedSSO_` ARN prefix is the trust anchor; settings come from `config.sso`. Account instances cannot host the required SAML app — use `cognito-native` (Cognito row above) instead. |
 
-## Model routing shape (verify IDs via MCP)
+## Select the release and models
 
-LiteLLM `model_list` entries map a client-facing alias → a backend route:
+For a running gateway, use the [LiteLLM upgrade procedure](litellm-upgrade.md) to compare the current pin, test the replacement and retain a working rollback target. A new proxy release does not require a model change.
 
-| Alias (client requests) | Backend route prefix | Auth | Guardrail |
-|---|---|---|---|
-| Claude (opus/sonnet/haiku/fable…) | `bedrock/global.anthropic.<model-id>` (verify with `aws bedrock list-inference-profiles`; recent models are `global.`-only, **not** `us.`) | SigV4 (Task Role), tokenless | ✅ attach Bedrock Guardrail |
-| GPT (5.x family: `gpt-5.6-sol`/`-terra`/`-luna`, `gpt-5.5`, `gpt-5.4`) | `bedrock_mantle/openai.<model-id>` | **Bearer token** (short-term Bedrock API key minted at runtime from the Task Role → env `BEDROCK_MANTLE_API_KEY`; never `AWS_BEARER_TOKEN_BEDROCK`; a present Bearer bypasses v1.98.0's upstream-disputed SigV4 fallback — see constraints.md); `aws_region_name`+`BEDROCK_MANTLE_REGION`+`BEDROCK_MANTLE_API_BASE`=us-east-1 | ❌ not compatible |
+1. Resolve the [official latest LiteLLM release](https://api.github.com/repos/BerriAI/litellm/releases/latest). Use its plain stable `vX.Y.Z` tag (no draft, RC or dev release); verify the image in the release notes has a `linux/arm64` manifest (`docker buildx imagetools inspect ghcr.io/berriai/litellm:<tag>`). Record the tag **and index digest** in the generated Dockerfile. Reuse that pin on rebuilds; repeat discovery on an explicit upgrade. If a newer release cannot be verified, report the last verified pin rather than calling it latest.
+2. Compare the [AWS model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) with [endpoint-specific discovery](https://docs.aws.amazon.com/bedrock/latest/userguide/models-get-info.html). For Claude, run `aws bedrock list-inference-profiles --region <gateway-region>`; choose an active profile allowed by the residency policy and use `get-inference-profile` to resolve its IAM targets. For GPT, list models using an authorized Bedrock credential at `GET https://bedrock-mantle.us-east-1.api.aws/v1/models`. Check status/access and the exact returned ID. The Mantle **discovery** path is `/v1/models`, even for models served under `/openai/v1/responses`. The runtime profile list does not establish Mantle availability.
+3. Check each selected **backend key** against the model map shipped with the exact image. A Mantle GPT needs native Responses support (`mode: responses` or `/v1/responses` in `supported_endpoints`), `use_openai_responses_path: true`, and the correct Bedrock token prices. For Claude check the specific regional/profile pricing. When upstream data is newer than the image, take a **commit-pinned** [upstream model map](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json), verify the rows against the AWS cards/pricing, and record its SHA-256. Bake it into the image as shown in [the Dockerfile](../patterns/litellm-gateway.md#21-dockerfile); never fetch a moving branch on gateway startup. A model missing either native routing or pricing stays out of the active list.
+4. Generate `MODELS`, the ECS `*_MODEL`/`*_BACKEND` variables and LiteLLM `model_list` from the same approved selection. Put **client aliases**, not provider IDs, in team allowlists and `config.litellm.modelAliases`. For an upgrade preserve existing aliases/routes that are still used, add new aliases alongside them, and update existing teams explicitly. Publish a new default only after the [live model checks](constraints.md#model-smoke-test-before-onboarding) pass with that team's virtual key. If no verified replacement qualifies, retain a working previous route or omit the affected client.
 
-Routing lives in `lib/config/constants.ts` (`MODELS`) and `services/litellm/config.yaml` (env-driven). Aliases are what tools like Claude Code / Codex send; keep them stable. GPT tiering: `gpt-5.6-sol` = flagship coding/agentic (1M context), `gpt-5.6-terra` = balanced, `gpt-5.6-luna` = economy/latency, with `gpt-5.5` (proven flagship) / `gpt-5.4` (proven economy, ≈2x cheaper than 5.5) as the fallback pair. ⛔ Any `gpt-5.6-*` alias requires the post-deploy Codex smoke test before onboarding (constraints.md GPT-5.6 gate).
+### Verified examples · 2026-11-22
+
+[LiteLLM v1.110.2](https://github.com/BerriAI/litellm/releases/tag/v1.110.2) is the stable baseline. Its bundled map predates GPT-6.2 and Fable 5.2; the Dockerfile pairs it with [upstream catalog revision 18fe30f](https://github.com/BerriAI/litellm/blob/18fe30f31d0b94683efa3b494e8da920f6b02f47/model_prices_and_context_window.json). These public model IDs do not imply access in a particular account:
+
+| Client alias | LiteLLM backend (examples) | Role |
+|---|---|---|
+| [`claude-opus-5-5`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-5.html) | `bedrock/global.anthropic.claude-opus-5-5` | Opus |
+| [`claude-sonnet-5-5`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html) | `bedrock/global.anthropic.claude-sonnet-5-5` | Sonnet |
+| [`claude-haiku-5-5`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html) | `bedrock/global.anthropic.claude-haiku-5-5` | Haiku |
+| [`claude-fable-5-2`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-fable-5-2.html) | `bedrock/global.anthropic.claude-fable-5-2` | Optional; account-owner consent for AWS review |
+| [`gpt-6.2-sol`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html) | `bedrock_mantle/openai.gpt-6.2-sol` | Standard Codex candidate |
+| [`gpt-6.2-astra`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html) | `bedrock_mantle/openai.gpt-6.2-astra` | Higher-cost reasoning candidate |
+| [`gpt-6.1-terra`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html), [`gpt-6-luna`](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html) | `bedrock_mantle/openai.gpt-6.1-terra`, `bedrock_mantle/openai.gpt-6-luna` | Optional lower-cost alternatives; qualify each separately |
+
+The `global.` Claude routes illustrate one profile choice. Do not infer a geographic prefix, GPT tier suffix, or fallback from another model's name.
 
 ## Third-party
 

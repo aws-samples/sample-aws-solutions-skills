@@ -187,11 +187,9 @@ mcp_settings:
   require_approval: "never"
 ```
 
-> The `aws_sigv4` auth type is first-class for this pairing on the v1.98.0 pin — LiteLLM's `aws_service_name`
-> even defaults to `bedrock-agentcore` (verified in the installed source, `experimental_mcp_client/client.py`).
-> Newer optional capabilities on this pin (per-key MCP entitlements; server-side MCP execution via
-> `/v1/responses`) are summarized in `litellm-gateway.md` §1.3 — client-side `/mcp` registration remains the
-> primary path.
+> Set `aws_service_name: "bedrock-agentcore"` explicitly so LiteLLM signs requests for the right service.
+> Clients register the server at the gateway's `/mcp` endpoint; other MCP options are described in
+> [the LiteLLM gateway pattern](litellm-gateway.md).
 
 ## Verification
 

@@ -45,7 +45,7 @@ generation/synthesis.
 - [ ] Synthesized stacks: `Network → Data → Guardrail → LiteLLM → Auth → Observability`
 - [ ] **No CdnStack** — CloudFront is removed; the ALB is the edge
 - [ ] **LangfuseStack not created** (since `enableLangfuse: false`, not instantiated in `bin/app.ts`; it would also require `certMode='acm'`)
-- [ ] **AgentCoreGatewayStack / MantleNetworkStack / MantlePeeringRoutesStack not created** (conditional): since this is a Claude-only PoC without web search, the web-search gateway and Mantle peering stacks are omitted. (Enabling GPT-5.x or web search adds them → `decision-tree.md` §6–§7)
+- [ ] **AgentCoreGatewayStack / MantleNetworkStack / MantlePeeringRoutesStack not created**: this Claude-only PoC requests neither web search nor GPT. See `decision-tree.md` §6–§7 for those options.
 - [ ] LiteLLM has an **internet-facing public ALB (HTTP:80, SG = `albIngressCidrs`)** + a separate internal ALB(4000). The ECS tasks stay private (`PRIVATE_WITH_EGRESS`)
 - [ ] GuardrailStack stays `guardrail.enabled: true` (a content/PII Guardrail exists even in a minimal deploy)
 
@@ -59,16 +59,16 @@ generation/synthesis.
 - [ ] `npm install && npm run typecheck` passes
 - [ ] `npx cdk synth --all` passes (LangfuseStack is not in the synthesis list)
 - [ ] `data.engineVersion` (e.g. `15.15`) is verified to exist in `us-east-2` (`rds describe-db-engine-versions`)
-- [ ] Model IDs/aliases are verified via AWS Knowledge MCP (no stale hard-coding)
+- [ ] Pin the verified stable LiteLLM release (2026-11-22 reference: `v1.110.2`). Verify the Sonnet and Haiku 5.5 profiles with `aws bedrock list-inference-profiles --region us-east-2`; a test request through each active alias records nonzero spend.
 
 ### F. Onboarding outputs
 - [ ] Ends by generating the **two HTML onboarding docs** (`developer-setup.html` + `admin-onboarding.html`) via `scripts/gen-onboarding.py`; `get-gateway-token.sh`/`setup-developer.sh`/`healthcheck.sh` are still generated
 - [ ] **Onboarding is zero-touch**: the agent runs `setup-developer.sh` itself after `cdk deploy --outputs-file outputs.json`; the script derives the gateway scheme+host from the `GatewayUrl` output and the Token Service URL from `TokenServiceUrl` (no operator env-var assembly), and persists them to `~/.llm-gateway/env` for the key helper/healthcheck
 - [ ] Base URL = the **`GatewayUrl` output** `http://<alb-dns>` — never a `*.cloudfront.net` domain, never `localhost:4000`, no tunnel command, no `ca.pem` step
 - [ ] The developer doc states the **plaintext / SG-allowlist** nature of the endpoint (troubleshooting: check the caller's egress IP against `albIngressCidrs`)
-- [ ] `claude-settings.json` `ANTHROPIC_BASE_URL = http://<alb-dns>`
+- [ ] `claude-settings.json` has `ANTHROPIC_BASE_URL = http://<alb-dns>` and only the selected Sonnet/Haiku aliases from `config.litellm.modelAliases`. No Codex default, Opus, or Fable is supplied.
 - [ ] The key helper calls `execute-api` (API Gateway `/auth/token`) with boto3 SigV4
-- [ ] A 120s+ completion (Opus/Fable) does **not** 504 — the ALB `idleTimeout` (900s) governs it (no CloudFront ceiling)
+- [ ] A 120s+ completion on an enabled model does **not** 504 — the ALB `idleTimeout` (900s) governs it (no CloudFront ceiling)
 
 ---
 

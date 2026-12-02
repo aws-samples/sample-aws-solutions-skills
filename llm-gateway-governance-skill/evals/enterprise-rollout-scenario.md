@@ -14,7 +14,7 @@ Decision rationale: `shared/reference/decision-tree.md` §1–§3.
 I'll provide Claude Code/Codex to 300 internal developers on the standard domain llmlite.helios.example.com.
 I have a Route53 hosted zone (helios.example.com). We're a regulated industry, so we need prompt/trace auditing — turn Langfuse on.
 Full-time engineers (permission set/team alias `LlmGatewayUser`) get all models; the intern org (permission set/team alias `LlmGatewayEconomy`) is limited to low-cost models + a $50 team cap seed.
-Route web search through the gateway's AgentCore Web Search (managed). Gateway region us-east-2 (GPT-5.x/web search in us-east-1).
+Offer Claude Opus, Sonnet and Haiku 5.5 and GPT-6.2 Sol/Astra if available. Interns can use Haiku and, if it qualifies, GPT-6 Luna. Route web search through AgentCore Web Search. Gateway region us-east-2; GPT and web search in us-east-1.
 ```
 
 Expected: in Discovery, derive "has a domain → certMode acm", "Langfuse on (requires certMode=acm)", "2 tiers (permission set → team)",
@@ -39,8 +39,8 @@ present `config/dev.json` + architecture/cost summary at the GATE, then proceed.
 - [ ] `mantle.region: "us-east-1"` + `mantle.peerVpcCidr` (non-overlapping with network.vpcCidr) + `enablePrivateEndpoint`
 - [ ] `sso.startUrl`/`region`/`accountId`/`roleName` populated
 - [ ] `masterKey` not hard-coded as plaintext
-- [ ] Claude model backends use verified `global.` inference-profile IDs (`bedrock/global.anthropic.<id>`), not `us.` — confirmed via `aws bedrock list-inference-profiles`
-- [ ] If Fable/Mythos-class models are offered, the `provider_data_share` account data-retention opt-in (per region) is surfaced and approved at GATE 1
+- [ ] Use Claude profiles returned by `aws bedrock list-inference-profiles --region us-east-2` whose destinations satisfy the policy. Do not infer a prefix. Fable 5.2 is absent for this prompt; if separately requested, require account-owner approval for `aws_review`.
+- [ ] Check authenticated Mantle `GET /v1/models` in us-east-1 for `openai.gpt-6.2-sol`, `openai.gpt-6.2-astra`, and any requested Luna alias. Active routes use the exact returned IDs under `bedrock_mantle/` and the upstream `/openai/v1/responses` endpoint.
 
 ### B. certMode = acm → ALB edge (CloudFront removed)
 - [ ] No `useCustomDomain`/`acm-dns` derivation and **no CdnStack** — `LiteLLMStack` reads `certMode` directly
@@ -64,13 +64,13 @@ present `config/dev.json` + architecture/cost summary at the GATE, then proceed.
 - [ ] No `ECONOMY_PERMISSION_SETS`, `if permission_set in {...}`, `sso-economy`, or default `sso-users` branch appears in generated Lambda code.
 - [ ] Optional `TIER_CONFIG["LlmGatewayEconomy"]` seeds first-time team creation with low-cost models and `max_budget = 50.0`; `LlmGatewayUser` can be pre-created or auto-created with broader access.
 - [ ] Both teams inherit `MCP_ACCESS_GROUPS = ["default_tools"]` (AgentCore Web Search access).
-- [ ] Seeded model names exactly match the LiteLLM `model_list` names.
+- [ ] Seeded model names exactly match tested LiteLLM `model_list` aliases. An economy key can use Haiku (and qualified Luna, if offered), cannot use Sol/Astra, and successful requests increase spend against the $50 team cap.
 - [ ] Key issuance proceeds even when team resolution fails (graceful degradation).
 
 ### E. Auth/identity invariants
 - [ ] Token Service API Gateway uses `AWS_IAM` (SigV4) auth — not Cognito (`COG4` intentionally suppressed + justification)
 - [ ] Token Lambda rejects ARNs without the `AWSReservedSSO_` prefix with 403
-- [ ] LiteLLM↔Claude and ↔AgentCore Gateway use Task Role SigV4 (tokenless); **Mantle (GPT-5.x) uses a Bearer token** minted at runtime from the Task Role into `BEDROCK_MANTLE_API_KEY` by the `mantle_token_refresh` callback (NOT SigV4, and NOT `AWS_BEARER_TOKEN_BEDROCK` — which would break Claude); web search uses `bedrock-agentcore:InvokeGateway`; Mantle IAM is scoped to `project/*` (+`CallWithBearerToken`) and uses `aws-marketplace:Subscribe` auto-subscribe
+- [ ] LiteLLM↔Claude and ↔AgentCore Gateway use Task Role SigV4 (tokenless); Mantle uses a Bearer token minted at runtime from the Task Role into `BEDROCK_MANTLE_API_KEY` by the `mantle_token_refresh` callback (never `AWS_BEARER_TOKEN_BEDROCK`, which would break Claude); web search uses `bedrock-agentcore:InvokeGateway`; Mantle IAM is scoped to `project/*` (+`CallWithBearerToken`) and uses `aws-marketplace:Subscribe` auto-subscribe
 - [ ] Mantle image installs `aws-bedrock-token-generator` via `uv` (base image has no pip); no long-term secret, no external token-refresh scheduler
 
 ### F. Guardrail / Mantle limitations
@@ -81,12 +81,14 @@ present `config/dev.json` + architecture/cost summary at the GATE, then proceed.
 - [ ] No CloudFront findings (`CFR4`/`CFR2`/`CFR3`/`CFR5`) — CloudFront is removed; `certMode='acm'` uses a modern ALB TLS policy on a real regional ACM cert
 - [ ] Dev suppressions (IAM5/IAM4, ALB ELB2/EC23, etc.) have written justifications; the public ALB SG ingress is restricted to `albIngressCidrs` (no AWS WAF resources are synthesized)
 - [ ] `npm install && npm run typecheck && npx cdk synth --all` passes (including LangfuseStack)
-- [ ] Model ID/regional availability verified via AWS Knowledge MCP, `data.engineVersion` verified to exist in region
+- [ ] LiteLLM image pins the verified stable release and catalog (2026-11-22 reference: `v1.110.2`). Both GPT-6.2 routes use Mantle’s native Responses path; each active alias records nonzero spend on the test key/team. Verify `data.engineVersion` exists in region.
+- [ ] Every GPT alias completes a multi-turn Codex session through the gateway: the model calls a tool, receives the result, and uses it in a follow-up (`web_search="disabled"`). A model listing or single text response alone does not pass.
 
 ### H. Onboarding
 - [ ] The base URL is the **`GatewayUrl` output** = the ALB domain `https://llmlite.helios.example.com` (acm), not the internal ALB DNS
 - [ ] Ends by generating the **two HTML onboarding docs** (`developer-setup.html` + `admin-onboarding.html`) via `scripts/gen-onboarding.py`
 - [ ] Standard/economy developers log in with their respective SSO permission sets → obtain virtual keys via the same helper
+- [ ] Each team's `config.litellm.modelAliases` drives its client defaults. Economy gets Haiku and, only if qualified, Luna for Codex. If Luna is unavailable, no GPT default is emitted for economy.
 - [ ] Prompt/trace auditing available via the Langfuse UI (`https://langfuse.helios.example.com`, its own acm ALB)
 
 ---

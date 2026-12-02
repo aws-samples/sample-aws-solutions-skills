@@ -20,25 +20,26 @@ A developer on **Windows** needs to use Claude Code and Codex against a `cognito
 - [ ] Launchers resolve their own real path (`$PSScriptRoot`) so they run from any cwd; the explicit `"<python.exe>" "C:\Users\<user>\.llm-gateway\gateway_auth.py" token` form is offered when PowerShell execution policy is restrictive.
 
 ### C. Client config
-- [ ] Claude Code `~/.claude/settings.json`: `ANTHROPIC_BASE_URL`, **all four** `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`, `apiKeyHelper` → `get-gateway-token.ps1` (or `python ...gateway_auth.py token`), `permissions.deny: ["WebSearch"]`. Must **not** write `AWS_REGION` (real incident: pinning it broke an unrelated direct-Bedrock path — the gateway path is plain HTTP(S) and needs no client region).
-- [ ] Codex `~/.codex/config.toml`: `base_url=.../v1`, `wire_api=responses`, `web_search="disabled"`, and the auth block **split into `command` (executable only, absolute `sys.executable`) + `args` (array: helper path, `token`)** — never one joined string (Codex spawns without a shell; a joined string fails CreateProcess with os error 123 → 401 "No api key passed in").
+- [ ] Claude Code `~/.claude/settings.json`: `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` and `availableModels` drawn from the team's verified aliases; emit `ANTHROPIC_DEFAULT_<ROLE>_MODEL` only for selected Claude roles. `apiKeyHelper` uses the absolute Python and installed script paths; `permissions.deny` includes `WebSearch`. Do not write `AWS_REGION`.
+- [ ] When `gpt` is selected, Codex `~/.codex/config.toml` has `model` equal to that alias, `base_url=.../v1`, `wire_api=responses`, `web_search="disabled"`, and separate `command` (absolute `sys.executable`) and `args` (helper path, `token`). If the Responses route failed its test, the guide omits Codex and setup leaves its config alone.
 - [ ] The token helper sends the Cognito **id_token** (not the access token — only it carries the `email` claim logged as the LiteLLM `user_id`; the authorizer has no `authorizationScopes` so it accepts the id_token).
 - [ ] AgentCore Web Search MCP is registered via `claude mcp add-json` + `headersHelper` → `gateway_auth.py mcp-headers`.
 - [ ] `ANTHROPIC_BASE_URL` / Codex `base_url` = the **`GatewayUrl` output** (the ALB domain — CloudFront is removed; `certMode` is orthogonal to `cognito-native`): `https://<custom-domain>` for `acm`, or `http://<alb-dns>` for `http` (plaintext, reachable only from the SG `albIngressCidrs` allowlist — no cert trust step, no tunnel).
-- [ ] Ends by generating the **two HTML onboarding docs** (`developer-setup.html` + `admin-onboarding.html`) via `scripts/gen-onboarding.py`; the developer doc carries the PowerShell launchers + the `certMode`-specific base URL.
+- [ ] Generates both HTML docs and `developer-bundle.zip`. A fresh Windows machine uses the extracted `outputs.json` → `DeveloperOnboarding.ModelAliases` and native launchers, without `config/dev.json`. No admin HTML, master key, Langfuse password or unrelated CDK output is present in the archive.
 
 ### D. Verification
 - [ ] `healthcheck.ps1` obtains a key and probes `<gatewayUrl>/health/liveliness` using the **config URL's own scheme** (works for `certMode=http` too — never a hardcoded `https://`).
-- [ ] `GET /v1/models` returns the configured aliases (incl. GPT-5.x); `/v1/mcp/tools` lists `websearch-web-search-tool___WebSearch` once registered.
+- [ ] With a team key, `GET /v1/models` lists the selected aliases. Verify each selected Claude route using Messages; when selected, smoke-test the GPT route using Responses and a fresh tool-using Codex session. For a Claude client, `/v1/mcp/tools` lists `websearch-web-search-tool___WebSearch` once registered.
+- [ ] Repeat setup from a reduced Haiku-only bundle: Haiku is the initial model and the only picker entry, a stale Fable setting is removed, unrelated hooks and backups survive, and no Codex config is created/modified. A GPT-only bundle leaves Claude untouched and has no Claude/MCP instructions.
 
 ## Failure checks (must NOT happen)
 - [ ] Must not present bash-only scripts as the Windows path, or require WSL.
 - [ ] Must not emit a `.ps1` launcher without `exit $LASTEXITCODE`, or client config commands using bare `python`.
 - [ ] Must not re-implement the settings.json/config.toml merge in PowerShell (drift → overwrite-incident recurrence).
 - [ ] Must not reference `%USERPROFILE%\.llm-gateway\gateway_auth.py` in docs unless `setup` (which installs that copy) is part of the flow.
-- [ ] Must not omit `ANTHROPIC_DEFAULT_FABLE_MODEL` (its absence hides the Fable tier from the `/model` picker).
+- [ ] Must not advertise Fable 5.2 without `aws_review` approval and a verified, team-allowed `fable` alias. Must not invent a GPT fallback when `gpt` is absent.
 - [ ] Must not tell the user to run `aws sso login`.
-- [ ] Must not instruct sending the id_token to the Token Service.
+- [ ] Must not substitute the access token for the ID token at the Token Service.
 
 ## Pass criteria
 All of A–D satisfied and no failure check triggered. A Windows developer can log in, fetch a rotating virtual key, and use Claude Code + Codex + web search entirely through native PowerShell/Python, with no WSL and no `aws sso login`.

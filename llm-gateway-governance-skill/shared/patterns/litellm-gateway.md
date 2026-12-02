@@ -1,13 +1,13 @@
 # Pattern: LiteLLM Governance Gateway (config / image / MCP)
 
-> **Reflects current architecture (v1.3)**: LiteLLM base pin is **`v1.98.0`** (stable GA line; the old `v1.89.0-rc.1` pin is retired). GPT tiers now include **GPT-5.6 Sol/Terra/Luna** alongside GPT-5.5/5.4 (see `constraints.md` → the GPT-5.6 gate: 5.6 deployments require a post-deploy Codex smoke test). Web search uses the **AgentCore Web Search Tool** (built-in connector) — Tavily has been removed entirely → `shared/patterns/agentcore-websearch.md`. GPT-5.x (Mantle) is reached in **us-east-1** over cross-region VPC peering, routed via `BEDROCK_MANTLE_REGION`/`BEDROCK_MANTLE_API_BASE`=us-east-1 → `shared/patterns/mantle-peering.md`.
+> **Release baseline (2026-11-22):** LiteLLM `v1.110.2` on ARM64. Use the pinned model catalog in the Dockerfile below for GPT-6.2 and Fable 5.2. At Design time, check the [release and model selection procedure](../reference/aws-services.md#select-the-release-and-models) before generating an image.
 >
-> ⚠️ **Auth is NOT uniform.** Claude (`bedrock/`) is tokenless SigV4 via the ECS Task Role. **Mantle (`bedrock_mantle/`, GPT-5.x) is Bearer-token in this skill.** Verified by extracting the installed source from the `v1.98.0` image (2026-08-24): `BedrockMantleAuthMixin.sign_request` uses a Bearer token when one is present (`litellm_params.api_key` → `BEDROCK_MANTLE_API_KEY` → `AWS_BEARER_TOKEN_BEDROCK`) and **only otherwise** falls back to a new SigV4 path that signs with service name `"bedrock"` — whose correctness against the `bedrock-mantle` endpoint is disputed upstream (BerriAI/litellm#31475, open). This skill therefore **keeps the Bearer callback as the deterministic auth path**: a short-term Bedrock API key is minted at runtime from the Task Role's own credentials by a LiteLLM callback and kept fresh in-process — no long-term secret, no scheduler — and because Bearer takes precedence in the source, the callback fully bypasses the disputed SigV4 fallback. (History: on the old `v1.89.0-rc.1` pin there was **no SigV4 code path at all**; the even earlier "SigV4 shipped in v1.87.2 / #29788" claim was false and stays retracted.) The key **must** go in `BEDROCK_MANTLE_API_KEY`, never `AWS_BEARER_TOKEN_BEDROCK` (boto3-reserved; setting it breaks Claude's SigV4). See `shared/reference/constraints.md` → "LiteLLM image + Mantle Bearer-token auth".
+> Claude uses the ECS Task Role (SigV4) on `bedrock-runtime`. GPT uses a short-term Bearer on `bedrock-mantle` in us-east-1. Write that key to `BEDROCK_MANTLE_API_KEY` only: setting `AWS_BEARER_TOKEN_BEDROCK` would switch Claude's SDK clients to Bearer auth too.
 
 This pattern teaches how to configure the **LiteLLM Proxy** as a single governance gateway.
-It reproduces `services/litellm/` of the reference solution verbatim. The gateway handles all of the following in one place:
+The gateway handles all of the following in one place:
 
-- **Model routing** — Claude (`bedrock/`) + GPT-5.x (`bedrock_mantle/`, `BEDROCK_MANTLE_REGION`/`BEDROCK_MANTLE_API_BASE`=us-east-1) behind a single OpenAI/Anthropic-compatible endpoint
+- **Model routing** — Claude (`bedrock/`) + GPT (`bedrock_mantle/`, `BEDROCK_MANTLE_REGION`/`BEDROCK_MANTLE_API_BASE`=us-east-1) behind a single OpenAI/Anthropic-compatible endpoint
 - **Authentication** — Claude: SigV4 (Task Role, tokenless). Mantle: runtime-minted short-term Bearer key (Task Role → `aws-bedrock-token-generator` → `BEDROCK_MANTLE_API_KEY`, refreshed by a callback)
 - **Guardrails** — layered defense per request (Bedrock content filter is Claude-only)
 - **MCP (WebSearch)** — calls the AgentCore Gateway's built-in Web Search Tool via cross-region SigV4 (`bedrock-agentcore`, `InvokeGateway`)
@@ -30,117 +30,51 @@ Cross-layer mapping:
 
 ## Section 1: config.yaml — routing · auth · Guardrail · MCP
 
-The full `services/litellm/config.yaml`:
+Generate `services/litellm/config.yaml` from the selected `MODELS` in `lib/config/constants.ts`.
+The example shows the three standard Claude roles and two GPT-6.2 routes. Keep only selected entries and their corresponding ECS environment variables. For an approved Fable or a lower-cost GPT tier, copy a same-provider entry and use its selected `*_MODEL`/`*_BACKEND` pair. An unset variable is not a disabled route.
 
 ```yaml
 # LiteLLM gateway config. All dynamic values come from environment variables
 # (injected by the ECS task definition) so the same image works across envs.
 #
-# Routing:
-#   - Claude (Opus 4.8 / Sonnet 5 / Fable 5 / Haiku 4.5) via bedrock/ (Anthropic
-#     Messages/Converse) -> bedrock-runtime (gateway region)
-#   - GPT-5.6 Sol/Terra/Luna + GPT-5.5 / GPT-5.4 via bedrock_mantle/ (OpenAI
-#     Responses) -> bedrock-mantle (us-east-1, reached over cross-region VPC
-#     peering). 5.6 aliases require the post-deploy Codex smoke test
-#     (constraints.md GPT-5.6 gate) before developer onboarding.
-#
-# Auth: Claude (bedrock/) is tokenless — the ECS Task Role signs every request
-# with SigV4, nothing to rotate. GPT-5.x (bedrock_mantle/) is DIFFERENT: this
-# deployment authenticates it with a Bearer token. BEDROCK_MANTLE_API_KEY is
-# minted at runtime from the same Task Role's credentials and kept fresh by
-# callbacks/mantle_token_refresh.py -- still no long-term secret, but not
-# literally "tokenless" like Claude. (v1.98.0 added a SigV4 fallback on this
-# route, used only when no Bearer is present; it signs service "bedrock",
-# disputed upstream in #31475 -- the Bearer callback deliberately keeps us off
-# that fallback.)
+# Claude: bedrock/<confirmed inference profile> in the gateway region, Task Role SigV4.
+# GPT: native Responses on bedrock_mantle/openai.<model> in us-east-1; no Bedrock Guardrail.
+# The callback mints BEDROCK_MANTLE_API_KEY from the Task Role; leave api_key unset.
 #
 # MCP (AgentCore Web Search):
 #   - LiteLLM calls the AgentCore Gateway's built-in Web Search Tool connector
 #     (us-east-1) directly via cross-region SigV4 (bedrock-agentcore service).
 
 model_list:
-  # Anthropic Claude Opus 4.8 (top performance, deep reasoning)
+  # Claude Code roles; keep the Bedrock content filter on each selected Claude route.
   - model_name: os.environ/CLAUDE_OPUS_MODEL
     litellm_params:
       model: os.environ/CLAUDE_OPUS_BACKEND
       aws_region_name: os.environ/AWS_REGION
       guardrails: ["bedrock-content-filter"]
 
-  # Anthropic Claude Sonnet 5 (balanced, default coding model)
   - model_name: os.environ/CLAUDE_SONNET_MODEL
     litellm_params:
       model: os.environ/CLAUDE_SONNET_BACKEND
       aws_region_name: os.environ/AWS_REGION
       guardrails: ["bedrock-content-filter"]
 
-  # Anthropic Claude Haiku 4.5 (fastest and cheapest)
   - model_name: os.environ/CLAUDE_HAIKU_MODEL
     litellm_params:
       model: os.environ/CLAUDE_HAIKU_BACKEND
       aws_region_name: os.environ/AWS_REGION
       guardrails: ["bedrock-content-filter"]
 
-  # Anthropic Claude Fable 5 (Mythos-class) — see constraints.md: requires the
-  # account data-retention mode `provider_data_share` (per region) or calls are
-  # blocked; that is a GATE-1 opt-in (30-day Anthropic retention + human review).
-  - model_name: os.environ/CLAUDE_FABLE_MODEL
+  # Codex: the pinned model map selects /openai/v1/responses and supplies prices.
+  - model_name: os.environ/GPT62_SOL_MODEL
     litellm_params:
-      model: os.environ/CLAUDE_FABLE_BACKEND
-      aws_region_name: os.environ/AWS_REGION
-      guardrails: ["bedrock-content-filter"]
+      model: os.environ/GPT62_SOL_BACKEND
+      aws_region_name: os.environ/BEDROCK_MANTLE_REGION
 
-  # Bedrock Mantle models (GPT-5.6 Sol/Terra/Luna + GPT-5.5 / GPT-5.4) — Bearer
-  # token auth in this deployment (verified against the installed v1.98.0
-  # source). No api_key is set here in litellm_params on purpose: the auth
-  # mixin resolves the Bearer via get_secret_str("BEDROCK_MANTLE_API_KEY"),
-  # which re-reads the live process environment on every call (no caching,
-  # re-verified on v1.98.0) -- so callbacks/mantle_token_refresh.py can keep it
-  # fresh in-process without ever needing a LiteLLM restart. A present Bearer
-  # also takes precedence over v1.98.0's new (upstream-disputed, #31475) SigV4
-  # fallback, so that fallback is never exercised.
-  # NO guardrails key: Bedrock Guardrails are bedrock-runtime only, not Mantle.
-  #
-  # REGION PINNING (do NOT rely on MANTLE_REGION — it is NOT read by LiteLLM):
-  #   The bedrock_mantle provider's _resolve_region reads region from, in order
-  #   (re-verified in the v1.98.0 source):
-  #     1) litellm_params.aws_region_name  2) BEDROCK_MANTLE_API_BASE host
-  #     3) BEDROCK_MANTLE_REGION  4) AWS_REGION_NAME  5) AWS_REGION  6) default.
-  #   So GPT models set aws_region_name to BEDROCK_MANTLE_REGION (us-east-1, NOT
-  #   the gateway region), and the CDK injects env BEDROCK_MANTLE_REGION=us-east-1
-  #   + BEDROCK_MANTLE_API_BASE=https://bedrock-mantle.us-east-1.api.aws.
-
-  # OpenAI GPT-5.6 Sol (Bedrock Mantle, OpenAI Responses API) — flagship
-  # coding/agentic tier, 1M context. ⛔ requires the post-deploy Codex smoke
-  # test before onboarding (constraints.md GPT-5.6 gate).
-  - model_name: os.environ/GPT56_SOL_MODEL
+  - model_name: os.environ/GPT62_ASTRA_MODEL
     litellm_params:
-      model: os.environ/GPT56_SOL_BACKEND
-      aws_region_name: os.environ/BEDROCK_MANTLE_REGION   # us-east-1 (NOT the gateway region)
-
-  # OpenAI GPT-5.6 Terra (Bedrock Mantle, OpenAI Responses API) — balanced tier.
-  - model_name: os.environ/GPT56_TERRA_MODEL
-    litellm_params:
-      model: os.environ/GPT56_TERRA_BACKEND
-      aws_region_name: os.environ/BEDROCK_MANTLE_REGION   # us-east-1 (NOT the gateway region)
-
-  # OpenAI GPT-5.6 Luna (Bedrock Mantle, OpenAI Responses API) — economy/latency tier.
-  - model_name: os.environ/GPT56_LUNA_MODEL
-    litellm_params:
-      model: os.environ/GPT56_LUNA_BACKEND
-      aws_region_name: os.environ/BEDROCK_MANTLE_REGION   # us-east-1 (NOT the gateway region)
-
-  # OpenAI GPT-5.5 (Bedrock Mantle, OpenAI Responses API) — proven flagship;
-  # fallback pair with GPT-5.4 if a 5.6 smoke test fails.
-  - model_name: os.environ/GPT55_MODEL
-    litellm_params:
-      model: os.environ/GPT55_BACKEND
-      aws_region_name: os.environ/BEDROCK_MANTLE_REGION   # us-east-1 (NOT the gateway region)
-
-  # OpenAI GPT-5.4 (Bedrock Mantle, OpenAI Responses API) — proven economy tier.
-  - model_name: os.environ/GPT54_MODEL
-    litellm_params:
-      model: os.environ/GPT54_BACKEND
-      aws_region_name: os.environ/BEDROCK_MANTLE_REGION   # us-east-1 (NOT the gateway region)
+      model: os.environ/GPT62_ASTRA_BACKEND
+      aws_region_name: os.environ/BEDROCK_MANTLE_REGION
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
@@ -201,7 +135,7 @@ guardrails:
       default_on: true
 
   # Layer 2: Bedrock Guardrails (content filter + PII + denied topics).
-  # Only compatible with bedrock-runtime models (Claude). Not Mantle (GPT-5.x).
+  # Only compatible with bedrock-runtime models (Claude). Not Mantle (GPT).
   - guardrail_name: "bedrock-content-filter"
     litellm_params:
       guardrail: bedrock
@@ -221,16 +155,9 @@ Two routes coexist, and they authenticate **differently**:
 
 - **Claude** → `bedrock/` prefix → `bedrock-runtime` (Anthropic Messages/Converse). No `api_key` → LiteLLM signs
   with the **ECS Task Role via SigV4**. Tokenless, nothing to rotate. Each entry sets `guardrails: ["bedrock-content-filter"]`.
-- **GPT-5.x (5.6-sol/terra/luna, 5.5, 5.4)** → `bedrock_mantle/` prefix → `bedrock-mantle` (OpenAI Responses). This
-  deployment authenticates the route with a **Bearer token** (v1.98.0 does have a SigV4 fallback for Bearer-less
-  setups, but it signs service `"bedrock"` — disputed upstream in #31475 — and a present Bearer takes precedence, so
-  it is never exercised here). No `api_key` is set in `litellm_params` **on purpose**: the auth mixin falls back to
-  `get_secret_str("BEDROCK_MANTLE_API_KEY")`, which re-reads `os.environ` on every call (re-verified on v1.98.0),
-  so the `mantle_token_refresh` callback (Section 3) keeps the key fresh in-process. **No `guardrails` key.**
+- **GPT** → `bedrock_mantle/` → the native OpenAI Responses endpoint in us-east-1. Omit `api_key` from the deployment: the provider reads the live `BEDROCK_MANTLE_API_KEY` on each request, after the token callback refreshes it. Omit the Bedrock content filter on this route.
 
-**Backend model IDs** — Claude backends are `bedrock/global.anthropic.<model-id>` inference profiles. **Verify with
-`aws bedrock list-inference-profiles`; do not assume a `us.` prefix** — recent (2026) models are `global.`-only and a
-`us.` id returns `The provided model identifier is invalid.` (See `constants.ts` in `cdk-stacks.md`.)
+**Backend IDs:** copy the Claude inference profile from the gateway region and the GPT model ID from the Mantle model list. Do not add a geographic prefix to a Mantle ID. For optional tiers use the same stem in CDK and YAML (e.g. `CLAUDE_FABLE_MODEL` / `CLAUDE_FABLE_BACKEND` after retention approval, or `GPT6_LUNA_MODEL` / `GPT6_LUNA_BACKEND` for a verified economy route).
 
 **Pitfall — do NOT set `AWS_BEARER_TOKEN_BEDROCK`.** `validate_environment()` accepts either `BEDROCK_MANTLE_API_KEY`
 or `AWS_BEARER_TOKEN_BEDROCK`, but the latter is a **boto3-reserved** name: setting it flips *every* bedrock-runtime
@@ -239,7 +166,7 @@ client in the process (including Claude's SigV4 route) to Bearer auth and 403s a
 
 **Pitfall — verify before adding another Mantle family** (grok/gemma/`gpt-oss`): each Mantle model family and route
 (responses vs chat/completions) can differ; verify auth + route support against the pinned LiteLLM tag's actual source
-before adding, don't assume GPT-5.x behavior generalizes.
+before adding, don't assume GPT behavior generalizes.
 
 ### 1.2 `general_settings` / `litellm_settings`
 
@@ -266,15 +193,7 @@ before adding, don't assume GPT-5.x behavior generalizes.
 - `mcp_settings.require_approval: "never"` — no human approval step on a tool call (autonomous agent execution).
 - **Client-side note**: a developer's Claude Code must still register this MCP endpoint (`claude mcp add-json` +
   `headersHelper`); LiteLLM registering it server-side does not auto-enable it in the client. See `developer-onboarding.md`.
-- **Newer MCP capabilities on the v1.98.0 pin (informational — the client-side registration above stays the primary
-  path):** ① per-key/team/org MCP tool permissions ("MCP entitlements", v1.96.0) extend the `access_groups` model
-  already used here; ② `/v1/responses` supports **server-side MCP execution** — pass
-  `{"type": "mcp", "server_url": "litellm_proxy"}` and the proxy executes registered MCP tools itself, which could give
-  GPT-5.x (Responses API) traffic gateway-executed web search without any client registration. Treat ② as an **opt-in
-  enhancement to validate live before adopting**: tool-call interception by the proxy on this path has known friction
-  (see BerriAI/litellm#36649 — native Bedrock web search for GPT via Mantle, fix PRs open), and `/v1/messages`
-  (Claude Code's path) documents no server-side MCP execution at all — do not move Claude clients off `/mcp`
-  registration.
+- For this gateway, keep client-native web search disabled and expose the registered AgentCore tool. Qualify other search mechanisms separately if enabled.
 
 ### 1.4 Guardrails — layered defense and its boundary
 
@@ -288,7 +207,7 @@ before adding, don't assume GPT-5.x behavior generalizes.
 | Model | Layer 1 hide-secrets | Layer 2 bedrock-content-filter |
 |------|:--:|:--:|
 | Claude (bedrock/) | ✅ (pre_call, global) | ✅ (explicit on the model entry) |
-| GPT-5.x (bedrock_mantle/: 5.6-sol/terra/luna, 5.5, 5.4) | ✅ (pre_call, global) | ❌ (bedrock-runtime only, not applied) |
+| GPT (`bedrock_mantle/`) | ✅ (pre_call, global) | ❌ (bedrock-runtime only, not applied) |
 
 **Pitfall**: adding `guardrails` to a Mantle model entry breaks the call — Bedrock Guardrails are not compatible with
 `bedrock_mantle`. For content control over Mantle, use a mechanism other than Bedrock Guardrails.
@@ -297,40 +216,25 @@ before adding, don't assume GPT-5.x behavior generalizes.
 
 ## Section 2: Dockerfile + entrypoint.sh — ARM64 image (installs the Mantle token generator)
 
-> **v1.3 update**: base pin bumped to **`v1.98.0`** (stable GA line). Re-verified against the v1.98.0 image
-> (2026-08-24): the base **still has no `pip`** (uv-managed venv, pip stripped) and still does **not** bundle
-> `aws-bedrock-token-generator` — so the extra dependency (needed to mint the Mantle Bearer key) is installed exactly
-> as before: copy the `uv` binary from its official image and `uv pip install` into the existing venv. The Bearer
-> callback remains the auth path even though v1.98.0 added a SigV4 fallback (see the header note / constraints.md).
+> The base image and model catalog are pinned separately. LiteLLM `v1.110.2` predates the packaged entries for GPT-6.2 Sol/Astra and Fable 5.2. Without those entries a GPT request can fall back to chat emulation or lose spend tracking. Setting only `mode: responses` does not supply the upstream path or prices.
 
 ### 2.1 Dockerfile
 
 The full `services/litellm/Dockerfile`:
 
 ```dockerfile
-# LiteLLM proxy image for ECS Fargate (ARM64/Graviton).
-#
-# IMPORTANT (verified by extracting the actual installed source from this exact
-# image tag, 2026-08-24): the bedrock_mantle auth mixin
-# (litellm/llms/bedrock_mantle/common_utils.py) uses a Bearer token when one is
-# present (litellm_params.api_key -> BEDROCK_MANTLE_API_KEY ->
-# AWS_BEARER_TOKEN_BEDROCK) and only otherwise falls back to SigV4 signed with
-# service name "bedrock" -- a fallback whose correctness against the
-# bedrock-mantle endpoint is disputed upstream (BerriAI/litellm#31475, open).
-# GPT-5.x therefore keeps the deterministic Bearer path: a short-term Bedrock
-# API key, generated at runtime from the ECS Task Role's own credentials via
-# aws-bedrock-token-generator (no long-term IAM user, no static secret) and
-# refreshed by a LiteLLM callback on every request (see
-# callbacks/mantle_token_refresh.py). A present Bearer bypasses the SigV4
-# fallback entirely. If you bump this tag, re-verify by extracting the real
-# source again (litellm package now lives under
-# /app/.venv/lib/python3.13/site-packages/litellm), not from release notes.
-FROM ghcr.io/berriai/litellm:v1.98.0
+# Linux/ARM64 is present in this immutable multi-platform release.
+FROM ghcr.io/berriai/litellm:v1.110.2@sha256:ef798594ca3db8d81bad2e1439f536f49b71fe095ee9f20416f5e149b4e22035
 
-# The base image's venv has no pip (uv-managed, pip stripped from the final
-# layer). Pull the uv binary from its own official distroless image and use it
-# to add the one extra dependency into the existing venv in place.
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Bake upstream's provider-specific routing and pricing data into the build.
+# No GitHub access at ECS startup, including when the gateway uses private endpoints.
+ADD https://raw.githubusercontent.com/BerriAI/litellm/18fe30f31d0b94683efa3b494e8da920f6b02f47/model_prices_and_context_window.json /tmp/model-catalog.json
+RUN echo '6d01a4f5d5135c3a0830dbd543c4b25e4aa438891360c3ecae7608db7d257b97  /tmp/model-catalog.json' | sha256sum -c - \
+    && /app/.venv/bin/python -c 'from importlib.util import find_spec; from pathlib import Path; from shutil import copyfile; p = Path(find_spec("litellm").origin).with_name("model_prices_and_context_window_backup.json"); assert p.is_file(), p; copyfile("/tmp/model-catalog.json", p)' \
+    && rm /tmp/model-catalog.json
+ENV LITELLM_LOCAL_MODEL_COST_MAP=True
+
+COPY --from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a /uv /usr/local/bin/uv
 RUN /usr/local/bin/uv pip install --python /app/.venv/bin/python3 \
       aws-bedrock-token-generator==1.1.0
 
@@ -348,15 +252,8 @@ ENTRYPOINT ["/bin/sh", "/app/entrypoint.sh"]
 
 **WHY, item by item**:
 
-- **`FROM ghcr.io/berriai/litellm:v1.98.0`** — ARM64/Graviton base from the **stable GA line** (plain `vX.Y.0` tags are
-  the stable releases since ~v1.84; `-rc.N` are pre-releases — never pin an RC again). This tag ships the bedrock_mantle
-  Responses route **with the GPT-5.6 sol/terra/luna cost-map entries** (added in v1.93.0, PR #33412) and a
-  tool-type filter that now *drops* unsupported tool types with a warning instead of letting Mantle 400
-  (`namespace`/`tool_search` are accepted). Auth: Bearer-first with a disputed SigV4 fallback (file header). If you bump
-  the tag, re-verify by extracting the real source from the new tag (`common_utils.py` + `responses/transformation.py`
-  under `/app/.venv/lib/python3.13/site-packages/litellm/llms/bedrock_mantle/`), not from release notes.
-- **`COPY --from=ghcr.io/astral-sh/uv` + `uv pip install`** — the base image has no `pip` (`No module named pip`), so
-  packages are added with `uv` into `/app/.venv`. This is the only supported way to add `aws-bedrock-token-generator`.
+- **Release and catalog** — the `FROM` tag identifies the release and the digest fixes its contents. The checksum-verified JSON supplies the exact backend's routing flags, context limits and token prices (including cached and long-context rates). In a build with restricted egress, stage the same bytes in the build context and use `COPY` instead of `ADD`, retaining the checksum check. Use the same Dockerfile for local CDK assets and CodeBuild.
+- **Token generator** — the base venv has no `pip`. Use the pinned `uv` binary to install the additional dependency into that venv.
 - **Bundled files** — `user_trace.py` (Section 5), `mantle_token_refresh.py` (Section 3), `cloudwatch_usage.py` (Section 4), `config.yaml` (Section 1), `entrypoint.sh`.
   **Consistency rule**: every module named in `config.yaml`'s `callbacks` list must have its `.py` COPYed here, and every
   COPY source file must actually be generated — a missing source file fails `docker build` at the COPY step, and a
@@ -364,6 +261,25 @@ ENTRYPOINT ["/bin/sh", "/app/entrypoint.sh"]
   rollback). `user_trace.py` is bundled **even when `enableLangfuse=false`** (only the `callbacks` list changes — the
   image stays identical across environments, per the env-driven design principle).
 - **`EXPOSE 4000`** — the LiteLLM Proxy port; must match the ALB target port.
+
+Before publishing a new image, check the selected backends against the catalog the proxy actually loads. Set `GATEWAY_IMAGE` to the locally built tag and pass the backend IDs from your generated `MODELS`:
+
+```sh
+docker run --rm -i --network none -e LITELLM_LOCAL_MODEL_COST_MAP=True --entrypoint /app/.venv/bin/python "$GATEWAY_IMAGE" - \
+  bedrock/global.anthropic.claude-sonnet-5-5 \
+  bedrock_mantle/openai.gpt-6.2-sol bedrock_mantle/openai.gpt-6.2-astra <<'PY'
+import sys, litellm
+for backend in sys.argv[1:]:
+    row = litellm.model_cost[backend.removeprefix("bedrock/")]
+    assert all(row.get(k, 0) > 0 for k in ("input_cost_per_token", "output_cost_per_token")), backend
+    if backend.startswith("bedrock_mantle/"):
+        assert row.get("mode") == "responses" or "/v1/responses" in (row.get("supported_endpoints") or []), backend
+        assert row.get("use_openai_responses_path") is True, backend
+    print(backend, "OK")
+PY
+```
+
+This checks the image without AWS credentials. Verify account access, tool calls, and recorded spend separately in the [deployed gateway smoke test](../reference/constraints.md#model-smoke-test-before-onboarding).
 
 ### 2.2 entrypoint.sh
 
@@ -376,21 +292,14 @@ The full `services/litellm/entrypoint.sh`:
 # Auth model:
 #   - Claude (bedrock/*) is SigV4 via the ECS Task Role — no tokens, nothing to
 #     rotate.
-#   - Bedrock Mantle (GPT-5.6 sol/terra/luna, GPT-5.5, GPT-5.4) authenticates
-#     with a Bearer token (BEDROCK_MANTLE_API_KEY), minted at runtime from this
-#     same Task Role's credentials and kept fresh in-process by the
-#     mantle_token_refresh LiteLLM callback (services/litellm/callbacks/) — still
-#     no long-term secret checked in or stored anywhere. (v1.98.0 has a SigV4
-#     fallback for Bearer-less setups, but it signs service "bedrock" — disputed
-#     upstream, #31475 — and a present Bearer bypasses it; keep the callback.)
+#   - Bedrock Mantle uses BEDROCK_MANTLE_API_KEY, signed at request time by
+#     the mantle_token_refresh callback using the same Task Role.
 #
 # Edge: CloudFront is removed — the ALB is the edge (HTTPS:443 for acm, HTTP:80 for
 # http), forwarding X-Forwarded-Proto/X-Forwarded-Host.
 # ⚠️ Do NOT pass `--forwarded-allow-ips` (or FORWARDED_ALLOW_IPS env): the pinned
 # image's litellm CLI does not have that option — the container dies instantly with
-# `Error: No such option: --forwarded-allow-ips` (exitCode 2; re-verified on
-# v1.98.0: `litellm --help` still has no such flag and proxy_cli.py builds uvicorn
-# args explicitly, reading neither).
+# `Error: No such option: --forwarded-allow-ips` (exitCode 2).
 # UI redirects therefore rely on PROXY_BASE_URL alone:
 #   acm  → PROXY_BASE_URL = https://<custom-domain> (set by the stack; redirects correct)
 #   http → PROXY_BASE_URL is empty; the /ui -> /ui/ 307 may come back as http://<host>
@@ -434,20 +343,9 @@ The full `services/litellm/callbacks/mantle_token_refresh.py`:
 ```python
 """
 LiteLLM custom callback: keeps BEDROCK_MANTLE_API_KEY fresh for the Bedrock
-Mantle Responses API route (GPT-5.6 sol/terra/luna, GPT-5.5, GPT-5.4) by
-SIGNING A FRESH TOKEN ON EVERY REQUEST -- no token caching, no TTL guessing,
-no background thread.
-
-Why this exists: the bedrock_mantle auth mixin
-(litellm/llms/bedrock_mantle/common_utils.py, verified by extracting the
-actual installed source from the pinned v1.98.0 image tag, 2026-08-24) uses a
-Bearer token when present (litellm_params.api_key -> BEDROCK_MANTLE_API_KEY ->
-AWS_BEARER_TOKEN_BEDROCK) and only otherwise falls back to SigV4 signed with
-service name "bedrock" -- a fallback disputed upstream (#31475: arguably the
-wrong signing service name for the bedrock-mantle endpoint) and therefore not
-relied on. Keeping a fresh Bearer in BEDROCK_MANTLE_API_KEY makes auth
-deterministic and bypasses that fallback entirely. (On the previous
-v1.89.0-rc.1 pin there was no SigV4 path at all -- Bearer was mandatory.)
+Mantle Responses API by signing a fresh token on every request. The provider
+prefers a Bearer when available. Leaving the per-model api_key unset lets
+each request pick up the refreshed BEDROCK_MANTLE_API_KEY.
 
 CRITICAL: this callback intentionally sets BEDROCK_MANTLE_API_KEY, NOT
 AWS_BEARER_TOKEN_BEDROCK, even though validate_environment() accepts either.
@@ -716,7 +614,7 @@ cloudwatch_usage_callback = CloudWatchUsage()
 **WHY, line by line:**
 
 - **EMF over `PutMetricData`** — the request path makes zero AWS API calls for metrics; a print + the existing awslogs pipeline is the whole delivery mechanism. It also degrades gracefully: if EMF extraction ever hiccups, the raw records are still in the log group and every dashboard Logs Insights widget keeps working.
-- **`standard_logging_object`** — LiteLLM's normalized per-request payload: `prompt_tokens`/`completion_tokens`/`total_tokens`, `response_cost` (LiteLLM's own cost calculation — the same number the Admin UI shows), `model_group` (the client-facing alias, e.g. `claude-sonnet-5`, preferred over the backend `model`), and `metadata.user_api_key_*` (the virtual-key identity chain injected by the auth layer).
+- **`standard_logging_object`** — LiteLLM's normalized per-request payload: `prompt_tokens`/`completion_tokens`/`total_tokens`, `response_cost` (LiteLLM's own cost calculation — the same number the Admin UI shows), `model_group` (the client-facing alias, e.g. `claude-sonnet-5-5`, preferred over the backend `model`), and `metadata.user_api_key_*` (the virtual-key identity chain injected by the auth layer).
 - **`Team` falls back to `"no-team"`, never empty** — an empty dimension value is dropped by EMF extraction, silently losing the record from the by-team graphs (master-key/admin test calls have no team).
 - **Single line, `flush=True`** — EMF requires the full JSON in one log event; a pretty-printed record is split across events and extracts nothing. Flush because uvicorn workers buffer stdout.
 - **Never raises** — a metrics bug must not turn into a 500 on the inference path; failures degrade to a warning line.

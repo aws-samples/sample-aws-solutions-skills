@@ -127,8 +127,8 @@ RESPONSE_KEY = os.environ.get("RESPONSE_KEY", "api_key")
 _SSO_ARN_RE = re.compile(r"^arn:aws:sts::(\d+):assumed-role/AWSReservedSSO_([^_/]+)_[^/]+/(.+)$")
 MCP_ACCESS_GROUPS = ["default_tools"]
 TIER_CONFIG: dict[str, dict[str, Any]] = {
-    # Optional one-time team creation seeds, keyed by team_alias.
-    # "llmgw-economy": {"models": ["gpt-5.4", "claude-haiku-4-5"], "max_budget": 50.0},
+    # Seed only active, team-approved aliases after spend and Codex checks; omit Luna if unavailable.
+    # "llmgw-economy": {"models": ["claude-haiku-5-5", "gpt-6-luna"], "max_budget": 50.0},
 }
 
 @dataclass(frozen=True)
@@ -401,8 +401,8 @@ MCP_ACCESS_GROUPS = ["default_tools"]
 # Once the team exists, every future change to its budget/allowlist happens in the
 # Admin UI (Teams -> edit) -- this dict is never read again for that team_alias.
 TIER_CONFIG: dict[str, dict[str, Any]] = {
-    # Example seeded by Discovery answers -- delete or add entries as needed.
-    # "team-economy": {"models": ["gpt-5.4", "claude-sonnet-5", "claude-haiku-4-5"], "max_budget": 50.0},
+    # Example for a team that qualified Haiku and Luna; omit any unavailable alias.
+    # "team-economy": {"models": ["claude-haiku-5-5", "gpt-6-luna"], "max_budget": 50.0},
 }
 
 
@@ -500,7 +500,7 @@ def _get_cached_key(username: str) -> Optional[str]:
     return None
 
 
-def _cache_key(username: str, virtual_key: str) -> None:
+def _cache_key(username: str, virtual_key: str, source: str = "sso") -> None:
     # WHY: single-item structure pk=USER#<username>, sk=VIRTUAL_KEY. Auto-expires via TTL.
     #      Even if the write fails, the key is already issued, so it is best-effort — swallow the exception.
     # WHY min(): the cache must expire BEFORE the key does (KEY_DURATION_SECONDS), or the
@@ -515,7 +515,7 @@ def _cache_key(username: str, virtual_key: str) -> None:
                 "pk": f"USER#{username}",
                 "sk": "VIRTUAL_KEY",
                 "virtual_key": virtual_key,
-                "key_alias": f"sso-{username}",
+                "key_alias": f"{source}-{username}",  # matches /key/generate; "sso" for the legacy caller
                 "ttl": int(time.time()) + ttl_seconds,
             }
         )
@@ -826,8 +826,8 @@ RESPONSE_KEY = os.environ.get("RESPONSE_KEY", "api_key")
 _SSO_ARN_RE = re.compile(r"^arn:aws:sts::(\d+):assumed-role/AWSReservedSSO_([^_/]+)_[^/]+/(.+)$")
 MCP_ACCESS_GROUPS = ["default_tools"]
 TIER_CONFIG: dict[str, dict[str, Any]] = {
-    # Optional one-time team creation seeds, keyed by team_alias.
-    # "llmgw-economy": {"models": ["gpt-5.4", "claude-haiku-4-5"], "max_budget": 50.0},
+    # Seed only active, team-approved aliases after spend and Codex checks; omit Luna if unavailable.
+    # "llmgw-economy": {"models": ["claude-haiku-5-5", "gpt-6-luna"], "max_budget": 50.0},
 }
 
 @dataclass(frozen=True)

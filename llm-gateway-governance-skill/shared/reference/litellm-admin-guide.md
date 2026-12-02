@@ -90,13 +90,13 @@ logs in, e.g. to pre-configure billing separation.
 **Admin UI**: `/ui/` → **Teams** → **+ New Team** → set `Team Alias` **to exactly the authorization-unit name** (permission set for `org-sso`, Cognito User Pool Group name for `cognito-native`) — that name match is what connects the caller's identity to this team — optionally set
 `Models` (allowlist) and `Max Budget`.
 
-**API equivalent**:
+**API equivalent** (example assumes both aliases are active and tested):
 ```bash
 curl -s -X POST "$LITELLM_BASE/team/new" \
   -H "Authorization: Bearer $MASTER_KEY" -H "Content-Type: application/json" \
   -d '{
     "team_alias": "TeamResearch",
-    "models": ["claude-sonnet-5", "claude-haiku-4-5"],
+    "models": ["claude-sonnet-5-5", "claude-haiku-5-5"],
     "max_budget": 200.0,
     "object_permission": {"mcp_access_groups": ["default_tools"]}
   }' | jq .
@@ -128,7 +128,9 @@ team can call it yet** if that team has a `models` allowlist: `TIER_CONFIG` seed
 creation (Hard Constraint #13) and is never consulted again. A developer on an allowlisted team then gets
 `team not allowed to access model` even though `GET /v1/models` shows the new alias.
 
-For each allowlisted team (e.g. after adding the `gpt-5.6-*` tiers):
+Qualify the candidate in staging or on a restricted test route before exposing it to developers. Confirm the backend in the account's catalog and check nonzero spend with a test virtual key; for **every GPT alias** also complete a multi-turn Codex session that uses a tool and consumes its result. For GPT-6.2 on `v1.110.2`, follow the [pricing catalog instructions](../patterns/litellm-gateway.md).
+
+Then update only the teams authorized to use the candidate. For example, a research team adding Sol to its two existing Claude aliases:
 
 ```bash
 # 1. Find the team and its current allowlist
@@ -138,13 +140,10 @@ curl -s "$LITELLM_BASE/team/list" -H "Authorization: Bearer $MASTER_KEY" \
 # 2. Append the new alias(es) — send the FULL desired list, not a delta
 curl -s -X POST "$LITELLM_BASE/team/update" \
   -H "Authorization: Bearer $MASTER_KEY" -H "Content-Type: application/json" \
-  -d '{"team_id": "<team_id>", "models": ["gpt-5.4", "gpt-5.6-luna", "claude-sonnet-5", "claude-haiku-4-5"]}' | jq .
+  -d '{"team_id": "<team_id>", "models": ["claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.2-sol"]}' | jq .
 ```
 
-Or via the UI: **Teams** → the team → edit **Models**. Teams with **no** allowlist (unrestricted) pick up new
-models automatically and need nothing. Existing virtual keys inherit the team change on their next use — no key
-reissue. ⚠️ If the new model is a `gpt-5.6-*` alias, complete the post-deploy Codex smoke test (constraints.md
-GPT-5.6 gate) **before** widening any team's allowlist to include it.
+Or use **Teams** → the team → **Models**. An unrestricted team can access a new route as soon as it is deployed; use explicit allowlists if access must remain staged. Existing virtual keys inherit the team change on their next use. Regenerate each team's client config with its tested, allowed `config.litellm.modelAliases`; an economy team's Codex default must not point at a research-only route.
 
 ---
 
@@ -250,9 +249,7 @@ reset periodically, e.g. `30d` for monthly, `1mo` depending on version's accepte
 dropdown for the exact enum it supports).
 
 - `max_budget` is a **cumulative USD cap** across every key on that team. Once exceeded, LiteLLM rejects
-  further calls with a budget-exceeded error — this is what the economy tier's "$50 per-person cap" example
-  relies on (each economy user gets their **own key on the shared economy team**, but if you want a true
-  per-person cap rather than a shared pool, budget the **key**, not just the team — see §4.2).
+  further calls with a budget-exceeded error. The economy example's $50 is shared across all members; for a separate cap per key, see §4.2.
 - To change a tier's budget for everyone at once (e.g. raise the intern cap from $50 to $75), update the team
   once — no need to touch individual keys.
 
@@ -319,11 +316,9 @@ an official LiteLLM doc page. Use these when you just need the click-path, not t
 
 > In this gateway, **Claude** (`bedrock/`) auth is via the ECS **Task Role** (SigV4, tokenless) — do not paste
 > static AWS access keys into `litellm_params`; leave credential fields empty so LiteLLM falls back to the
-> task's IAM role. **Mantle** (`bedrock_mantle/`, GPT-5.x) is the exception: its Responses route has no SigV4
-> path, so a short-term Bearer key is minted at runtime into `BEDROCK_MANTLE_API_KEY` by the
+> task's IAM role. For **Mantle** (`bedrock_mantle/`), this gateway mints a short-term Bearer key into `BEDROCK_MANTLE_API_KEY` using the
 > `mantle_token_refresh` callback (never `AWS_BEARER_TOKEN_BEDROCK` — that boto3-reserved name would break
-> Claude). This is Hard Constraint #6. Only `model_name`/`model`/`aws_region_name` need to be set per model per
-> the Bedrock docs above; do not add an `api_key` for Mantle in `litellm_params` (the callback supplies it via env).
+> Claude). Do not add an `api_key` for Mantle in `litellm_params`. Use the selected Responses backend and pricing metadata from the [gateway configuration](../patterns/litellm-gateway.md), then confirm spend is recorded under the intended alias and team.
 
 ### 5.2 Per-user budget
 
@@ -405,6 +400,7 @@ Run the steps in this order — revocation first (immediate effect), identity re
 
 ## Related documents
 
+- [Upgrade LiteLLM on an existing gateway](litellm-upgrade.md) — release check, database migration, local/CodeBuild rollout and rollback
 - `shared/reference/sso-setup.md` — provisioning the IdC permission sets/groups that drive team creation
 - `shared/examples/economy-tiering.md` — the exact Token Lambda code implementing tier→team→budget mapping
 - `shared/patterns/litellm-gateway.md` — `config.yaml`, model routing, Guardrails, MCP wiring

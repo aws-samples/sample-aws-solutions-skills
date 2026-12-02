@@ -5,6 +5,8 @@ Emitted into the generated CDK app as `scripts/gen-onboarding.py`. Produces two
 self-contained HTML docs from the token-ized templates in `templates/onboarding/`:
   - developer-setup.html   (SHAREABLE: Claude Code / Codex setup only, NO secrets)
   - admin-onboarding.html  (OPERATOR-ONLY: real values incl. secrets, password-change, offboarding)
+Also produces developer-bundle.zip: the developer guide, client scripts, and
+a public outputs.json carrying only endpoint/SSO fields and the selected aliases.
 
 Inputs: outputs.json (from `cdk deploy --outputs-file`) + config/dev.json.
 The admin doc embeds the LiteLLM master key (config.litellm.masterKey) and, with
@@ -15,8 +17,11 @@ Usage:
   python scripts/gen-onboarding.py --outputs outputs.json --config config/dev.json \
       --templates templates/onboarding --out-dir onboarding [--fetch-secrets]
 """
-import argparse, json, os, re, stat, subprocess, sys
+import argparse, json, os, re, stat, subprocess, sys, zipfile
+from html import escape
 from pathlib import Path
+
+from onboarding_models import audience_sso_role, claude_model_fields, selected_aliases
 
 
 def flatten_outputs(o):
@@ -39,22 +44,23 @@ def strip_conditionals(html, active):
     """Keep <!--IF cond-->..<!--ENDIF--> only when `cond` is in `active`."""
     def repl(m):
         return m.group(2) if m.group(1).strip() in active else ""
-    return re.sub(r"<!--IF ([^>]+)-->(.*?)<!--ENDIF-->", repl, html, flags=re.S)
+    rendered = re.sub(r"<!--IF ([^>]+)-->(.*?)<!--ENDIF-->", repl, html, flags=re.S)
+    return re.sub(r"^[ \t]+$", "", rendered, flags=re.M)
 
 
 def fill(html, tokens):
-    for k, v in tokens.items():
-        html = html.replace("{{%s}}" % k, str(v))
-    return html
+    # Values are text, never a second template pass or markup.
+    return re.sub(r"{{([A-Z_]+)}}", lambda m: escape(str(tokens[m[1]]), quote=False), html)
 
 
 def build_tokens(flat, config, fetch_secrets=False):
     """Token dict + active-conditional set from flattened cdk outputs + config.
     Shared by main() and docs/onboarding-preview/regen-preview.py (which feeds
-    sample values and keeps ALL conditional blocks for the showcase render)."""
+    sample values and showcases the auth/certificate alternatives)."""
     litellm = config.get("litellm", {})
     lf = config.get("langfuse", {})
-    aliases = litellm.get("modelAliases", {})
+    aliases = selected_aliases(litellm.get("modelAliases"))
+    claude = claude_model_fields(aliases)
 
     auth_mode = config.get("authMode", "org-sso")
     cert_mode = litellm.get("certMode", "acm")
@@ -65,7 +71,9 @@ def build_tokens(flat, config, fetch_secrets=False):
     if not gateway_url:
         alb = pick(flat, "AlbDns", "PublicAlbDns")
         scheme = "http" if cert_mode == "http" else "https"
-        gateway_url = ("%s://%s" % (scheme, alb)) if alb else "https://REPLACE-with-gateway-url"
+        if not alb:
+            raise ValueError("outputs.json is missing GatewayUrl/AlbDns")
+        gateway_url = "%s://%s" % (scheme, alb)
 
     langfuse_url = pick(flat, "LangfuseUrl", "LangfuseCfDomain")
     langfuse_on = bool(langfuse_url) or bool(config.get("enableLangfuse"))
@@ -85,12 +93,18 @@ def build_tokens(flat, config, fetch_secrets=False):
     token_cmd = litellm.get("helperPath", "./scripts/get-gateway-token.sh")
     mcp_headers_cmd = "~/.llm-gateway/get-mcp-headers.sh"  # written by setup (POSIX)
     # Windows commands — no bash: the doc must show the python form against the
-    # ~/.llm-gateway copy that `setup` installs (setup itself writes the client
-    # configs with the absolute sys.executable path; `py -3` is the safe generic
-    # form for a doc, since bare `python` may hit the Microsoft Store alias stub).
-    token_cmd_win = litellm.get(
-        "helperPathWindows", r'py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" token')
+    # ~/.llm-gateway copy that `setup` installs for MCP and use the native
+    # PowerShell launcher for command-line checks.
+    token_cmd_win = litellm.get("helperPathWindows", r".\scripts\get-gateway-token.ps1")
     mcp_headers_cmd_win = r'py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" mcp-headers'
+    claude_settings = {}
+    if claude:
+        env = {"ANTHROPIC_BASE_URL": gateway_url, **claude["env"]}
+        if auth_mode == "org-sso":
+            env["AWS_PROFILE"] = "llm-gateway"
+        claude_settings = {"env": env, "availableModels": claude["availableModels"],
+                           "apiKeyHelper": "<absolute bundle path>/scripts/get-gateway-token.sh",
+                           "permissions": {"deny": ["WebSearch"]}}
 
     tokens = {
         "GATEWAY_URL": gateway_url,
@@ -101,22 +115,22 @@ def build_tokens(flat, config, fetch_secrets=False):
                               default="(CloudWatch console → Dashboards → %s)" % pick(flat, "DashboardName", default="disabled")),
         "LANGFUSE_URL": langfuse_url or "(비활성)",
         "REGION": region, "AUTH_MODE": auth_mode, "CERT_MODE": cert_mode,
-        "OPUS": aliases.get("opus", "claude-opus-4-8"),
-        "SONNET": aliases.get("sonnet", "claude-sonnet-5"),
-        "HAIKU": aliases.get("haiku", "claude-haiku-4-5"),
-        "FABLE": aliases.get("fable", "claude-fable-5"),
-        "GPT": aliases.get("gpt", "gpt-5.5"),
-        "APIKEY_HELPER": token_cmd, "TOKEN_CMD": token_cmd,
+        "REFRESH_DAYS": config.get("cognitoNative", {}).get("refreshTokenValidityDays", 30),
+        "CLIENTS": " / ".join(name for name, on in (("Claude Code", claude), ("Codex", "gpt" in aliases)) if on),
+        "MODEL_LIST": ", ".join(dict.fromkeys(aliases.values())),
+        "CLAUDE_SETTINGS": json.dumps(claude_settings, ensure_ascii=False, indent=2),
+        "GPT": aliases.get("gpt", ""),
+        "GPT_TOML": json.dumps(aliases.get("gpt"), ensure_ascii=False),
+        "TOKEN_CMD": token_cmd,
         "TOKEN_CMD_WIN": token_cmd_win,
-        "MCP_HEADERS_CMD": mcp_headers_cmd, "MCP_HEADERS_CMD_WIN": mcp_headers_cmd_win,
-        "LOGIN_CMD": "llmgw-login",
+        "MCP_HEADERS_CMD": mcp_headers_cmd, "MCP_HEADERS_CMD_WIN": json.dumps(mcp_headers_cmd_win),
         "COGNITO_POOL_ID": pick(flat, "CognitoUserPoolId"),
         "COGNITO_CLIENT_ID": pick(flat, "CognitoAppClientId"),
         "COGNITO_HOSTED_UI": pick(flat, "CognitoHostedUiDomain"),
         "COGNITO_ISSUER": pick(flat, "CognitoIssuer"),
         "TEAM_GROUP_PREFIX": pick(flat, "CognitoTeamGroupPrefix", default="llmgw-"),
         "SSO_START_URL": pick(flat, "SsoStartUrl"), "SSO_ACCOUNT_ID": pick(flat, "SsoAccountId"),
-        "SSO_ROLE_NAME": pick(flat, "SsoRoleName"),
+        "SSO_ROLE_NAME": audience_sso_role(config, flat),
         "MASTER_KEY": litellm.get("masterKey", "(config.litellm.masterKey 참조)"),
         "MASTER_KEY_SECRET": pick(flat, "MasterKeySecretArn", default="%s-litellm-admin-key" % config.get("projectPrefix", "llmgw")),
         "LANGFUSE_ADMIN_EMAIL": lf.get("adminEmail", "admin@example.com"),
@@ -128,7 +142,43 @@ def build_tokens(flat, config, fetch_secrets=False):
     active = {"authMode=%s" % auth_mode, "certMode=%s" % cert_mode}
     if langfuse_on:
         active.add("langfuse=on")
+    if claude:
+        active.add("client=claude")
+    if "gpt" in aliases:
+        active.add("client=codex")
     return tokens, active
+
+
+def write_developer_bundle(out, scripts, flat, config, tokens):
+    # Allowlist both files and output fields; the deploy directory and dev.json
+    # may contain the master key, Langfuse credentials, or unrelated stack secrets.
+    cognito = config.get("authMode") == "cognito-native"
+    if not cognito:
+        flat = {**flat, "SsoRoleName": tokens["SSO_ROLE_NAME"]}  # same audience as both guides
+    fields = (("CognitoAppClientId", "CognitoHostedUiDomain") if cognito
+              else ("SsoStartUrl", "SsoAccountId", "SsoRoleName"))
+    required = ("TokenServiceUrl", *fields)
+    missing = [k for k in required if not flat.get(k)]
+    if missing:
+        raise ValueError("incomplete client outputs: " + ", ".join(missing))
+    public = {k: flat[k] for k in required}
+    if not cognito and flat.get("SsoRegion"):
+        public["SsoRegion"] = flat["SsoRegion"]
+    public.update(GatewayUrl=tokens["GATEWAY_URL"], ModelAliases=selected_aliases(config["litellm"].get("modelAliases")))
+
+    launchers = ["setup-developer", "get-gateway-token", "healthcheck"] + (["llmgw-login"] if cognito else [])
+    names = ["gateway_auth.py", "onboarding_models.py", *(f"{s}.{ext}" for s in launchers for ext in ("sh", "ps1"))]
+    files = {f"scripts/{name}": (scripts / name).read_bytes() for name in names}
+    files["outputs.json"] = json.dumps({"DeveloperOnboarding": public}, indent=2).encode()
+    files["developer-setup.html"] = (out / "developer-setup.html").read_bytes()
+    bundle = out / "developer-bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        for name, data in files.items():
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3  # preserve executable POSIX launchers, even when packaged on Windows
+            info.external_attr = (stat.S_IFREG | (0o755 if name.endswith(".sh") else 0o644)) << 16
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+    print("wrote %s (share this archive with the team)" % bundle)
 
 
 def main():
@@ -136,6 +186,7 @@ def main():
     ap.add_argument("--outputs", default="outputs.json")
     ap.add_argument("--config", default="config/dev.json")
     ap.add_argument("--templates", default="templates/onboarding")
+    ap.add_argument("--scripts-dir", default="scripts", help="generated client core and launchers to include")
     ap.add_argument("--out-dir", default="onboarding")
     ap.add_argument("--fetch-secrets", action="store_true",
                     help="pull the Langfuse admin secret value from AWS Secrets Manager (needs AWS creds)")
@@ -150,7 +201,9 @@ def main():
 
     for name, secret in (("developer-setup", False), ("admin-onboarding", True)):
         html = (tdir / ("%s.html.tmpl" % name)).read_text(encoding="utf-8")
-        html = fill(strip_conditionals(html, active), tokens)
+        fields = tokens if secret else {k: v for k, v in tokens.items()
+                                        if k not in ("MASTER_KEY", "LANGFUSE_ADMIN_PW")}
+        html = fill(strip_conditionals(html, active), fields)
         dst = out / ("%s.html" % name)
         dst.write_text(html, encoding="utf-8")
         if secret:
@@ -169,6 +222,7 @@ def main():
             print("⚠  %s contains REAL admin secrets (master key, Langfuse pw)." % dst)
             print("   Do NOT commit or share broadly. Add it to .gitignore.")
         print("wrote %s" % dst)
+    write_developer_bundle(out, Path(args.scripts_dir), flat, config, tokens)
 
 
 if __name__ == "__main__":

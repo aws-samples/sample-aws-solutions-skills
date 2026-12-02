@@ -1,7 +1,7 @@
 # Example — Economy Tiering (permission set → economy team: model allowlist + $50 budget cap)
 
-Hypothetical customer **"Orion Edu"** — a cost-governance scenario where full-time engineers get all models, while the
-intern/bootcamp-student org is limited to **low-cost models only + a $50 per-person budget cap**. The mechanism itself
+Hypothetical customer **"Orion Edu"** — a cost-governance scenario where full-time engineers get all approved models, while the
+intern/bootcamp-student org is limited to **low-cost models and a shared $50 team budget**. The mechanism itself
 is generic and console-driven: **the SSO permission set name *is* the LiteLLM team_alias**, 1:1, with no per-org
 branching in code (see `shared/patterns/lambda-handlers.md`'s `_resolve_team_id`). `TIER_CONFIG` below only seeds the
 economy team's *first-ever* creation with its starter budget/allowlist — after that, an admin manages it entirely
@@ -19,10 +19,10 @@ through the LiteLLM Admin UI, never by editing this Lambda again.
 
 | Question | Orion Edu answer |
 |---|---|
-| Tiers? | 2 — standard (all models, unlimited budget) + **economy** (low-cost models + $50/person cap) |
+| Tiers? | 2 — standard (all approved models, unlimited budget) + **economy** (low-cost models + $50 shared team cap) |
 | Economy target? | Interns/students. Separated by the IdC permission set `LlmGatewayEconomy` |
 | Standard target? | Full-time engineers. Permission set `LlmGatewayUser` |
-| Model policy? | The economy tier **blocks** high-cost models like Opus/GPT-5.6-Sol/GPT-5.5/Fable, allowing only Sonnet/Haiku/GPT-5.4/GPT-5.6-Luna |
+| Model policy? | Economy allows Claude Haiku 5.5 and, if the account offers it and the measured cost fits the budget, GPT-6 Luna. GPT-6.2 Sol/Astra, Opus and Fable are outside its allowlist. |
 | MCP? | Both tiers are allowed AgentCore Web Search (`default_tools`) |
 
 ---
@@ -46,8 +46,7 @@ through the LiteLLM Admin UI, never by editing this Lambda again.
 
 ## 3. Token Lambda constants (Orion Edu settings)
 
-Customize only `TIER_CONFIG` at the top of `lambda/token-service/handler.py` — this seeds the **initial** budget/models
-the *first* time each of these teams is auto-created; an admin can still change either afterward via the Admin UI:
+This example assumes the gateway has qualified `claude-haiku-5-5` and `gpt-6-luna` and recorded nonzero spend for each. Luna must also pass the multi-turn Codex tool test. If only Haiku qualifies, seed only Haiku and omit the team's Codex setup. Set `TIER_CONFIG` in `lambda/token-service/handler.py` before the team's first login; manage existing teams in the Admin UI.
 
 ```python
 # Scoped MCP access: SSO-issued keys join a team, which carries the
@@ -59,9 +58,9 @@ MCP_ACCESS_GROUPS = ["default_tools"]
 # a specific name). Once a team already exists, this dict is not consulted for it again;
 # manage models/max_budget going forward via the LiteLLM Admin UI (Teams -> edit).
 TIER_CONFIG = {
-    # Orion Edu's economy permission set/team: low-cost models only + $50 per-person cap.
+    # Orion Edu's economy permission set/team: $50 shared across its keys.
     "LlmGatewayEconomy": {
-        "models": ["gpt-5.4", "gpt-5.6-luna", "claude-sonnet-5", "claude-haiku-4-5"],  # excludes gpt-5.6-sol/-terra, gpt-5.5, claude-opus-4-8, claude-fable-5
+        "models": ["claude-haiku-5-5", "gpt-6-luna"],
         "max_budget": 50.0,
     },
     # "LlmGatewayUser" (standard) has no entry -> first login creates it with no
@@ -128,13 +127,11 @@ def _parse_sso_arn(arn: str) -> Optional[tuple[str, str, str]]:
 
 ## 6. LiteLLM-side consistency (must be kept in sync)
 
-- The model names in `TIER_CONFIG["LlmGatewayEconomy"]["models"]` must **exactly** match the names in LiteLLM `config.yaml`'s `model_list`.
-  Putting a non-existent model name in the allowlist causes economy users to be rejected when calling that model (an unintended block).
+- Match `TIER_CONFIG["LlmGatewayEconomy"]["models"]` to active LiteLLM `model_list[].model_name` values. For this team's onboarding, use `config.litellm.modelAliases` = `{"haiku":"claude-haiku-5-5","gpt":"gpt-6-luna"}`. Use Haiku as the Claude Code default. If no GPT alias qualifies, omit `gpt`; never hand this team the standard team's Sol/Astra client config.
 - `MCP_ACCESS_GROUPS = ["default_tools"]` only matches if the same group name exists in LiteLLM `mcp_servers.<name>.access_groups` (the AgentCore Web Search MCP).
 - **Permission-set names must not contain `_`** — since the name is now used verbatim as the `team_alias`, an underscore doesn't just break the old regex match, it silently produces the wrong team name with no error.
 
-> **Pitfall**: model IDs are volatile. Before finalizing `TIER_CONFIG`'s model names, verify model IDs and
-> regional availability via AWS Knowledge MCP (`aws___get_regional_availability`). Do not hard-code stale IDs.
+> Verify Claude profiles in the gateway region with `aws bedrock list-inference-profiles`. Discover Mantle IDs independently with authenticated `GET /v1/models` in us-east-1. See the [model catalog](../reference/aws-services.md).
 
 ---
 
@@ -158,8 +155,8 @@ want that org's first-ever login to auto-create the team with a non-default budg
 
 ## Verification checkpoints
 
-- Logging in with the `LlmGatewayEconomy` permission set → the issued key belongs to the same-named `LlmGatewayEconomy` team, `models`=the 3 low-cost types, `max_budget`=50.
-- Calling `claude-opus-4-8` with an economy key → LiteLLM rejects it as an allowlist violation.
+- Logging in with the `LlmGatewayEconomy` permission set → the issued key belongs to the same-named team, with only the selected economy aliases and `max_budget`=50. A request using the team's configured client default succeeds and increases team spend.
+- Calling an active but unallowlisted alias (for example `gpt-6.2-sol` on the standard tier) with the economy key → LiteLLM rejects it.
 - When the $50 cumulative cap is exceeded, LiteLLM returns a budget-exceeded error (guide the user on the path to request an increase from an admin).
 - The `LlmGatewayUser` permission set → the `LlmGatewayUser` team (unlimited, since `TIER_CONFIG` has no entry for it). Both tiers can use the AgentCore Web Search MCP.
 - Onboarding `TeamResearch` per §7 requires no Lambda redeploy — only IdC + Admin UI console actions.

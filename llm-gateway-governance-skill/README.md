@@ -13,20 +13,25 @@
 "Build an LLM gateway on AWS"
 "Govern Bedrock access for developers / central proxy for Claude Code and Codex"
 "Deploy LiteLLM on AWS with SSO virtual keys"
+"기존 게이트웨이의 모델과 권한을 유지하면서 LiteLLM을 다음 안정판으로 올려줘"
 "Build a developer-facing Bedrock governance gateway"
 "Build an internal proxy for Claude Code and Codex"
 "Deploy LiteLLM and issue virtual keys via SSO or Cognito"
 "Govern Bedrock when we only have an IAM Identity Center account instance (no org SSO)"
 ```
 
+## Upgrading an existing gateway
+
+Follow [Upgrade LiteLLM](shared/reference/litellm-upgrade.md) to compare versions, rehearse schema and client compatibility, deploy the proxy, and roll back if necessary. From a generated app, run `python3 scripts/check-litellm-release.py` to check the latest stable release, its immutable image digest, and ARM64 support. This read-only check does not require Docker or an AWS account. An older app can use the [same checker](shared/scripts/check-litellm-release.py) with `--dockerfile /path/to/app/services/litellm/Dockerfile`.
+
 ## What it builds
 
-A LiteLLM proxy on ECS Fargate behind an ALB edge (TLS via `certMode`: `acm` / `http` — always internet-facing, SG CIDR-restricted), with:
+A [LiteLLM v1.110.2](https://github.com/BerriAI/litellm/releases/tag/v1.110.2) proxy on ECS Fargate behind an ALB edge (TLS via `certMode`: `acm` / `http` — always internet-facing, SG CIDR-restricted), with:
 - **Token Service** issuing per-user LiteLLM virtual keys, in one of two auth modes: `org-sso` (API Gateway IAM auth, IdC **organization** instance, permission sets → `config.sso`) or **`cognito-native`** (API Gateway Cognito authorizer; an Amazon Cognito User Pool is the sole identity source — for IdC **account** instances or accounts with no usable org SSO → `config.cognitoNative`)
-- **Bedrock Guardrails** (content / PII / denied topics) for Claude routes
+- **Claude Opus, Sonnet, and Haiku 5.5** via Bedrock Runtime with Guardrails (content / PII / denied topics). Select inference profiles available to the gateway account and region. Fable 5.2 is optional and requires the account owner's `aws_review` opt-in.
 - **Managed web search** — AgentCore **Web Search Tool** (built-in `web-search` connector on an AgentCore Gateway, us-east-1; AWS_IAM SigV4). No third-party API key. (Replaces Tavily MCP.)
-- **Model & cost tiering** (model allowlist + budget cap, e.g. `gpt-5.6-luna`) by authorization unit — permission set in `org-sso`, Cognito User Pool Group in `cognito-native`
-- **Bedrock Mantle (GPT-5.6 `sol`/`terra`/`luna` + GPT-5.5 / 5.4)** reached privately in **us-east-1** over cross-region **VPC peering** (Bearer-token auth minted at runtime from the Task Role; on the pinned `v1.98.0` image a present Bearer takes precedence over the upstream-disputed SigV4 fallback, keeping auth deterministic). GPT-5.6 is supported on this pin — any deployed 5.6 alias must pass a post-deploy Codex smoke test before developer onboarding (see `shared/reference/constraints.md` → the GPT-5.6 gate).
+- **Model & cost tiering** (model allowlist + shared team budget) by permission set in `org-sso` or Cognito User Pool Group in `cognito-native`. Client defaults must be allowed for the developer's team.
+- **GPT-6.2 Sol and Astra** via Bedrock Mantle's Responses API in **us-east-1** over private VPC peering. GPT-6.1 Terra and GPT-6 Luna are optional choices. For every selected GPT alias, verify account access, a multi-turn Codex tool call, and nonzero recorded spend before onboarding developers. See the [model catalog](shared/reference/aws-services.md) and [proxy configuration](shared/patterns/litellm-gateway.md) for the required GPT-6.2 pricing metadata on this pin.
 - **Aurora Serverless v2** for LiteLLM + (optional) Langfuse trace storage
 - **Network isolation** (isolated DB, VPC endpoints; a public ALB edge in both modes with an `albIngressCidrs` SG allowlist — `acm` HTTPS:443, `http` HTTP:80 [plaintext, PoC-only]; a separate internal ALB for the Token Service)
 - **Claude tokenless auth** (ECS Task Role SigV4 — nothing to rotate); Mantle uses a short-term runtime-minted Bearer key (no long-term secret, no scheduler)
@@ -65,7 +70,11 @@ This skill generates a complete CDK app:
 - `lib/interfaces.ts`, `lib/config/{constants,schema}.ts`, `lib/nag-suppressions.ts`
 - `lambda/token-service/handler.py`, `lambda/db-init/handler.py`
 - `services/litellm/{config.yaml,Dockerfile,entrypoint.sh}`
+- `docs/litellm-upgrade.md`, `scripts/check-litellm-release.py` — the upgrade procedure and release checker for subsequent versions
 - `scripts/{get-gateway-token,setup-developer,healthcheck}.sh`, `templates/{claude-settings.json,codex-config.toml}`
+- `onboarding/developer-bundle.zip` — after the model smoke test, generate one bundle per team with its tested client aliases, setup guide, and macOS/Linux/Windows launchers.
+
+For a pre-deployment check without an AWS account, [run the AWS Emulator test](evals/aws-emulator.md). It exercises the Token Service's AWS dependencies, the LiteLLM proxy and a Bedrock Guardrail. It reports which model routes the emulator cannot serve.
 
 ## MCP requirements
 

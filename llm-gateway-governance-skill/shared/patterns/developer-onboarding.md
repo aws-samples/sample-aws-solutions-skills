@@ -1,8 +1,7 @@
 # Pattern — Developer Onboarding (authMode → key helper → virtual key)
 
 A pattern for regenerating the **client-side onboarding** that connects a developer's Claude Code / Codex to the internal
-LLM gateway. What this pattern covers is **3 shell scripts + 2 client templates**, all real code taken verbatim from the
-`scripts/`·`templates/` of the `llm-gateway-multi-agent` reference.
+LLM gateway. The operator chooses client routes in `config/dev.json` → `litellm.modelAliases` after the selected deployment aliases pass the wire tests and the target team's allowlist permits them. Both local setup and the distributed developer bundle use those exact values.
 
 Core flow (`org-sso`):
 
@@ -49,10 +48,10 @@ llmgw-login
 | returned virtual key (`sk-...`) | LiteLLM `/v1/messages`·`/v1/responses` | **LiteLLMStack** |
 | key issuance/cache | DynamoDB key cache | **AuthStack (Token Lambda + DDB)** |
 
-`setup-developer.sh` / `setup-developer.ps1` are **zero-touch** thin launchers over `gateway_auth.py setup` (§1A — ONE cross-platform implementation of all derivation/merge logic): they read `outputs.json` (`cdk deploy --outputs-file outputs.json`) and derive everything — no env vars to assemble by hand. Env vars exist only as overrides:
+`setup-developer.sh` / `setup-developer.ps1` both run `gateway_auth.py setup` (§1A). On the deploy host, setup reads endpoints from CDK's `outputs.json` and the team's selected aliases from `config/dev.json` → `litellm.modelAliases`. The developer archive from §6 has its own sanitized `outputs.json`: the `DeveloperOnboarding` object contains the client endpoints and a `ModelAliases` object with the same role → alias pairs. Both paths reject an empty or missing selection before changing client files. Env vars exist only as endpoint/profile overrides:
 - `ALB_DNS` + `GATEWAY_SCHEME` — auto-derived by splitting the `GatewayUrl` output (`https://<domain>` for acm, `http://<alb-dns>` for http). Override only when running without `outputs.json`.
 - `TOKEN_SERVICE_URL` — auto-derived from the `TokenServiceUrl` output.
-- `SSO_START_URL` / `SSO_ACCOUNT_ID` / `SSO_ROLE_NAME` — auto-derived from the AuthStack SSO outputs (org-sso).
+- In `org-sso`, the account comes from the stack and the role comes from the audience config's `sso.roleName`, falling back to the stack's `SsoRoleName` only when that config field is absent. The archive carries the resolved role as `DeveloperOnboarding.SsoRoleName`. `SSO_ACCOUNT_ID` / `SSO_ROLE_NAME` can fill missing fields but cannot override a different team identity. `SSO_START_URL` and `AWS_PROFILE_NAME` remain overrides.
 
 ---
 
@@ -62,7 +61,7 @@ The script that Claude Code's `apiKeyHelper` and Codex's `auth.command` run **id
 The contract is strict: **stdout is exactly one line with the token**, diagnostics go to stderr, non-zero exit on failure (launchers must **propagate** that exit code — Claude Code/Codex read it).
 
 > ⚠️ **POSIX-only legacy form.** This standalone bash+here-doc script remains valid for
-> macOS/Linux-only `org-sso` deployments. The **canonical cross-platform token path is
+> macOS/Linux-only `org-sso` deployments. Team-specific bundles use the §1A launchers so the token helper uses the profile that setup checked for the team's account and role. The **canonical cross-platform token path is
 > `gateway_auth.py token` (§1A)**, which implements the SAME SigV4 logic in Python for
 > `org-sso` **and** the Cognito flow for `cognito-native`. **Windows has no bash — a Windows
 > developer in an `org-sso` deployment MUST use `get-gateway-token.ps1` → `gateway_auth.py
@@ -197,6 +196,7 @@ Generate a **single Python core plus thin OS-specific launchers** for every depl
 
 ```text
 scripts/gateway_auth.py          # shared Python implementation (setup/login/token/healthcheck/mcp-headers, BOTH auth modes)
+scripts/onboarding_models.py     # copy shared/patterns/onboarding/onboarding_models.py; setup + HTML share the selection rules
 scripts/llmgw-login.sh           # macOS/Linux: login wrapper (cognito-native)
 scripts/llmgw-login.ps1          # Windows PowerShell: login wrapper (cognito-native)
 scripts/get-gateway-token.sh     # macOS/Linux: prints sk-... only
@@ -208,7 +208,7 @@ scripts/healthcheck.ps1          # Windows verification (thin wrapper)
 ```
 
 `gateway_auth.py` subcommands:
-- `setup`: **all onboarding derivation/merge logic lives here, once, cross-platform** (the `.sh`/`.ps1` setup scripts are thin wrappers, so the merge rules can never drift between OSes). Reads `outputs.json` (env vars remain overrides), derives the gateway/token URLs and `authMode` (Cognito outputs present → `cognito-native`, else `org-sso`), writes `~/.llm-gateway/config.json` (+ the legacy `env` file the POSIX `.sh` helpers read), **copies `gateway_auth.py` itself to `~/.llm-gateway/gateway_auth.py`** (a stable, repo-independent helper path — the path the docs reference), **merges** `~/.claude/settings.json` and `~/.codex/config.toml` (backup first — only our keys/block), and (org-sso) idempotently appends the AWS SSO profile. On Windows it writes the helper commands using `sys.executable` (never bare `python`, which may resolve to the Microsoft Store alias stub).
+- `setup`: derives the gateway/token URLs and auth mode (Cognito outputs present → `cognito-native`, else `org-sso`), validates the selected aliases, writes `~/.llm-gateway/config.json` and the legacy POSIX `env` file, and copies `gateway_auth.py` to `~/.llm-gateway/gateway_auth.py`. It merges only the client(s) with a selected route, after backing up their config, and appends the AWS SSO profile in `org-sso` mode. On Windows the helper commands use the absolute `sys.executable`.
 - `login`: `cognito-native` only — PKCE verifier/challenge, loopback HTTP listener (**loops until `/callback`** — a single `handle_request()` is a bug: any stray hit like favicon/preconnect would consume it), `webbrowser` to the Cognito Hosted UI `/oauth2/authorize`, code exchange at `/oauth2/token`, tokens cached under `~/.llm-gateway/`. In `org-sso` mode it exits with the correct `aws sso login` command instead.
 - `token`: **`org-sso`** → boto3 SigV4 POST to the Token Service (region parsed from the `execute-api` URL host, empty body byte-identical — same rules as §1; boto3 is imported lazily so `cognito-native` stays stdlib-only). **`cognito-native`** → refresh the Cognito tokens when needed and send `Authorization: Bearer <ID token>` (⚠️ **the id_token, not the access token** — only the id_token carries the `email` claim the Token Lambda logs as the LiteLLM `user_id`; an access token would authenticate but log an opaque `sub` UUID. The authorizer has no `authorizationScopes`, so it accepts the id_token; both tokens carry `cognito:groups`). Either way: parse `api_key`, print only the key to stdout, non-zero exit on failure.
 - `mcp-headers`: print `{"Authorization": "Bearer <key>"}` as JSON — the entry point for Claude Code's MCP `headersHelper` so the AgentCore Web Search MCP always gets a fresh virtual key with no static token in `.mcp.json`.
@@ -238,7 +238,7 @@ is a no-op there). stdout contract for `token`: EXACTLY the key, no newline;
 diagnostics to stderr; NON-ZERO EXIT on failure — launchers must propagate it
 (Claude Code / Codex read the exit code). Never prints refresh tokens.
 """
-import argparse, base64, hashlib, http.server, json, os, re, secrets, shutil, subprocess, sys, threading, time
+import argparse, base64, configparser, hashlib, http.server, json, os, re, secrets, shlex, shutil, subprocess, sys, threading, time
 import urllib.error, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
 from typing import Any
@@ -247,11 +247,6 @@ DEFAULT_CONFIG_DIR = Path.home() / ".llm-gateway"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.json"
 DEFAULT_TOKEN_CACHE_PATH = DEFAULT_CONFIG_DIR / "tokens.json"
 LOOPBACK_HOST, LOOPBACK_PORT = "127.0.0.1", 8400
-# "gpt" default = the proven gpt-5.5. If the deployment offers gpt-5.6-* AND the
-# post-deploy Codex smoke test passed (constraints.md GPT-5.6 gate), the operator
-# may promote it (e.g. "gpt": "gpt-5.6-sol") — never before the smoke test.
-DEFAULT_ALIASES = {"opus": "claude-opus-4-8", "sonnet": "claude-sonnet-5",
-                   "haiku": "claude-haiku-4-5", "fable": "claude-fable-5", "gpt": "gpt-5.5"}
 
 
 def _log(msg: str) -> None:
@@ -414,7 +409,9 @@ def _fetch_key_org_sso(cfg: dict[str, Any]) -> str:
               or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
     if not region:
         _log(f"ERROR: could not determine region from tokenServiceUrl={url}"); sys.exit(1)
-    profile = os.environ.get("AWS_PROFILE") or cfg.get("awsProfile", "llm-gateway")
+    # Use the profile setup checked for this audience, including when a Codex
+    # process inherits an unrelated AWS_PROFILE from the operator's shell.
+    profile = cfg.get("awsProfile") or os.environ.get("AWS_PROFILE") or "llm-gateway"
     try:
         session = boto3.Session(profile_name=profile, region_name=region)
         creds = session.get_credentials()
@@ -503,9 +500,9 @@ def cmd_healthcheck(cfg_path: Path, cache_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # setup — one-shot onboarding (ALL merge/derivation logic lives here, once)
 # --------------------------------------------------------------------------- #
-def _flatten_outputs(path: Path) -> dict[str, str]:
-    flat: dict[str, str] = {}
-    for stack in json.loads(path.read_text()).values():
+def _flatten_outputs(outputs: dict) -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for stack in outputs.values():
         if isinstance(stack, dict):
             flat.update(stack)
     return flat
@@ -520,8 +517,8 @@ def _helper_cmd(installed: Path, sub: str) -> str:
     if os.name == "nt":
         return f'"{sys.executable}" "{installed}" {sub}'
     if sub == "token":
-        return str(Path(__file__).resolve().parent / "get-gateway-token.sh")  # repo launcher (setup runs from scripts/)
-    return str(DEFAULT_CONFIG_DIR / "get-mcp-headers.sh")  # written by setup below
+        return shlex.quote(str(Path(__file__).resolve().parent / "get-gateway-token.sh"))
+    return shlex.quote(str(DEFAULT_CONFIG_DIR / "get-mcp-headers.sh"))
 
 
 def _helper_program_args(installed: Path, sub: str) -> "tuple[str, list[str]]":
@@ -539,7 +536,8 @@ def _helper_program_args(installed: Path, sub: str) -> "tuple[str, list[str]]":
     return str(DEFAULT_CONFIG_DIR / "get-mcp-headers.sh"), []
 
 
-def _merge_claude_settings(gw: str, region: str, auth_mode: str, aliases: dict, helper: str, stamp: str) -> None:
+def _merge_claude_settings(gw: str, auth_mode: str, model_fields: dict, helper: str, stamp: str) -> None:
+    from onboarding_models import CLAUDE_ROLES
     # MERGE, don't overwrite (real-deploy incident): ~/.claude/settings.json is
     # the user's own shared config — hooks/plugins/statusLine from other tools
     # live here. Back up first, then update ONLY our keys.
@@ -568,8 +566,7 @@ def _merge_claude_settings(gw: str, region: str, auth_mode: str, aliases: dict, 
     cfg.pop("awsCredentialExport", None)
     # Real incident (2026-08-25, immediately after fixing the remnants above): a
     # leftover `modelOverrides` table from a direct-Bedrock setup REWRITES our
-    # alias ("claude-opus-4-8") to the raw Bedrock id
-    # ("global.anthropic.claude-opus-4-8") BEFORE the request ever reaches
+    # deployment alias to a raw Bedrock profile id BEFORE the request ever reaches
     # ANTHROPIC_BASE_URL — the gateway has no model registered under that raw id,
     # so LiteLLM 400s with "Invalid model name". `fallbackModel` is the same
     # problem (raw Bedrock ids Claude Code retries with on error), and
@@ -589,16 +586,13 @@ def _merge_claude_settings(gw: str, region: str, auth_mode: str, aliases: dict, 
     # direct-Bedrock auth path on the machine (its Bedrock access was scoped to a
     # different region) — 403 "not authorized to perform:
     # bedrock:InvokeModelWithResponseStream". Leaving AWS_REGION alone removes
-    # that failure mode; the `region` param is used elsewhere in setup (e.g.
-    # deriving org-sso's AWS_PROFILE region), not written into settings.
-    env.update({
-        "ANTHROPIC_BASE_URL": gw,
-        # ALL FOUR aliases — omitting Fable hides that tier from /model.
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": aliases["opus"],
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": aliases["sonnet"],
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": aliases["haiku"],
-        "ANTHROPIC_DEFAULT_FABLE_MODEL": aliases["fable"],
-    })
+    # that failure mode. Clear prior gateway tiers (including revoked Fable),
+    # then advertise only the team's selected aliases.
+    for role in CLAUDE_ROLES:
+        env.pop(f"ANTHROPIC_DEFAULT_{role.upper()}_MODEL", None)
+    env["ANTHROPIC_BASE_URL"] = gw
+    env.update(model_fields["env"])
+    cfg["availableModels"] = model_fields["availableModels"]
     if auth_mode == "org-sso":
         env["AWS_PROFILE"] = os.environ.get("AWS_PROFILE_NAME", "llm-gateway")
     cfg["apiKeyHelper"] = helper
@@ -690,7 +684,7 @@ def _merge_codex_config(gw: str, aliases: dict, prog_args: "tuple[str, list[str]
         return region_text
 
     top = force_upsert(top, "model_provider", 'model_provider = "llm-gateway"')
-    top = force_upsert(top, "model", f'model = "{aliases["gpt"]}"')
+    top = force_upsert(top, "model", f'model = "{esc(aliases["gpt"])}"')
     # web_search MUST be disabled (real incident): custom providers default the
     # web_search capability ON, Codex's interactive TUI then attaches a web_search
     # tool, and Mantle rejects it ("Live web access is not yet available") -> LiteLLM
@@ -703,34 +697,60 @@ def _merge_codex_config(gw: str, aliases: dict, prog_args: "tuple[str, list[str]
 
 
 def _write_sso_profile(flat: dict[str, str], region: str) -> None:
-    # Additive only — never clobbers existing profiles (same shape the legacy
-    # bash setup wrote: [sso-session] + [profile], both named llm-gateway).
+    # Preserve unrelated sections and never silently log an economy user into the standard team.
+    def identity(field, env_name):
+        wanted, override = flat.get(field), os.environ.get(env_name)
+        if wanted and override and wanted != override:
+            sys.exit(f"ERROR: {env_name} conflicts with the selected team's {field} ({wanted}). "
+                     "Unset the override or use the correct team's bundle.")
+        return wanted or override
+
     start_url = os.environ.get("SSO_START_URL") or flat.get("SsoStartUrl", "")
-    account_id = os.environ.get("SSO_ACCOUNT_ID") or flat.get("SsoAccountId", "")
-    role_name = os.environ.get("SSO_ROLE_NAME") or flat.get("SsoRoleName", "")
-    if not (start_url and account_id and role_name):
-        _log("==> Skipping ~/.aws/config profile creation (SSO outputs not present)")
-        return
+    account_id = identity("SsoAccountId", "SSO_ACCOUNT_ID")
+    role_name = identity("SsoRoleName", "SSO_ROLE_NAME")
     name = os.environ.get("AWS_PROFILE_NAME", "llm-gateway")
     sso_region = os.environ.get("SSO_REGION") or flat.get("SsoRegion", "us-east-1")
-    aws_cfg = Path.home() / ".aws" / "config"
-    aws_cfg.parent.mkdir(parents=True, exist_ok=True)
-    existing = aws_cfg.read_text() if aws_cfg.exists() else ""
-    if re.search(rf"^\[profile {re.escape(name)}\]", existing, flags=re.M):
-        _log(f"==> ~/.aws/config already has [profile {name}] - unchanged")
+    aws_cfg = Path(os.environ.get("AWS_CONFIG_FILE") or Path.home() / ".aws" / "config").expanduser()
+    ini = configparser.RawConfigParser()
+    if aws_cfg.exists():
+        try:
+            ini.read_string(aws_cfg.read_text(encoding="utf-8"))
+        except configparser.Error as exc:
+            sys.exit(f"ERROR: cannot check the SSO profile in {aws_cfg}: {exc}")
+    profile = "default" if name == "default" else f"profile {name}"
+    session = f"sso-session {name}"
+    if ini.has_section(profile):
+        for field, wanted in (("sso_account_id", account_id), ("sso_role_name", role_name)):
+            if wanted and wanted != ini.get(profile, field, fallback=""):
+                sys.exit(f"ERROR: [{profile}] in {aws_cfg} has a different {field}; this team requires "
+                         f"{wanted}. Set AWS_PROFILE_NAME to an unused name and run setup again. No files changed.")
+        _log(f"==> Reusing matching [{profile}] in {aws_cfg}")
         return
-    with aws_cfg.open("a") as f:
-        f.write(f"\n[sso-session {name}]\nsso_start_url = {start_url}\nsso_region = {sso_region}\n"
-                "sso_registration_scopes = sso:account:access\n"
-                f"\n[profile {name}]\nsso_session = {name}\nsso_account_id = {account_id}\n"
+    if not (start_url and account_id and role_name):
+        _log("==> Skipping AWS profile creation (SSO outputs not present)")
+        return
+    if ini.has_section(session) and (ini.get(session, "sso_start_url", fallback="") != start_url or
+                                     ini.get(session, "sso_region", fallback="") != sso_region):
+        sys.exit(f"ERROR: [{session}] in {aws_cfg} belongs to a different SSO session. "
+                 "Set AWS_PROFILE_NAME to an unused name and run setup again. No files changed.")
+    aws_cfg.parent.mkdir(parents=True, exist_ok=True)
+    with aws_cfg.open("a", encoding="utf-8") as f:
+        if not ini.has_section(session):
+            f.write(f"\n[{session}]\nsso_start_url = {start_url}\nsso_region = {sso_region}\n"
+                    "sso_registration_scopes = sso:account:access\n")
+        f.write(f"\n[{profile}]\nsso_session = {name}\nsso_account_id = {account_id}\n"
                 f"sso_role_name = {role_name}\nregion = {region}\n")
-    _log(f"==> Added SSO profile [profile {name}] to ~/.aws/config")
+    _log(f"==> Added [{profile}] to {aws_cfg}")
 
 
 def cmd_setup(cfg_path: Path, _cache_path: Path, outputs_arg) -> None:
+    # Only setup needs this bundled module. The installed single-file token/log-in helper does not.
+    from onboarding_models import audience_sso_role, claude_model_fields, selected_aliases
+
     repo = Path(__file__).resolve().parent.parent  # scripts/ -> repo root
     outputs_path = Path(outputs_arg or os.environ.get("OUTPUTS_FILE") or repo / "outputs.json")
-    flat = _flatten_outputs(outputs_path) if outputs_path.exists() else {}
+    outputs = json.loads(outputs_path.read_text(encoding="utf-8")) if outputs_path.exists() else {}
+    flat = _flatten_outputs(outputs)
     # ---- derive endpoints (env vars are OVERRIDES — the zero-touch contract) --
     gw = os.environ.get("GATEWAY_URL") or flat.get("GatewayUrl", "")
     if not gw:
@@ -780,6 +800,24 @@ def cmd_setup(cfg_path: Path, _cache_path: Path, outputs_arg) -> None:
              "       Refusing to write a broken config.")
         sys.exit(1)
 
+    # Validate the selection before changing anything on the workstation.
+    # A developer archive carries only the public selection and client endpoints.
+    try:
+        if "DeveloperOnboarding" in outputs:
+            aliases = selected_aliases(outputs["DeveloperOnboarding"].get("ModelAliases"))
+        else:
+            dev_json = repo / "config" / "dev.json"  # deploy host only; never distribute
+            deploy_config = json.loads(dev_json.read_text(encoding="utf-8"))
+            aliases = selected_aliases(deploy_config["litellm"].get("modelAliases"))
+            if auth_mode == "org-sso":
+                flat["SsoRoleName"] = audience_sso_role(deploy_config, flat)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        sys.exit(f"ERROR: no valid model selection: {exc}. Use a complete developer bundle, or on the "
+                 "deploy host set litellm.modelAliases to the tested aliases allowed for this team.")
+    cfg["modelAliases"] = aliases
+    if auth_mode == "org-sso":
+        _write_sso_profile(flat, region)  # check the team identity before installing or merging anything
+
     # ---- install: config + a stable copy of this file (repo-independent path) -
     DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -808,29 +846,28 @@ def cmd_setup(cfg_path: Path, _cache_path: Path, outputs_arg) -> None:
         mcp_sh.chmod(0o755)
     _log(f"==> Wrote {cfg_path} and installed helper copy at {installed}")
 
-    aliases = dict(DEFAULT_ALIASES)
-    dev_json = repo / "config" / "dev.json"
-    if dev_json.exists():
-        try:
-            aliases.update(json.loads(dev_json.read_text()).get("litellm", {}).get("modelAliases", {}) or {})
-        except Exception:  # noqa: BLE001
-            pass
-
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    _log("==> Merging Claude Code settings (~/.claude/settings.json)")
-    _merge_claude_settings(gw, region, auth_mode, aliases, _helper_cmd(installed, "token"), stamp)
-    _log("==> Merging Codex config (~/.codex/config.toml)")
-    _merge_codex_config(gw, aliases, _helper_program_args(installed, "token"), stamp)
-    if auth_mode == "org-sso":
-        _write_sso_profile(flat, region)
-
+    clients = []
+    model_fields = claude_model_fields(aliases)
+    if model_fields:
+        _log("==> Merging Claude Code settings (~/.claude/settings.json)")
+        _merge_claude_settings(gw, auth_mode, model_fields, _helper_cmd(installed, "token"), stamp)
+        clients.append("claude")
+    else:
+        _log("==> Skipping Claude Code (no selected Claude route)")
+    if "gpt" in aliases:
+        _log("==> Merging Codex config (~/.codex/config.toml)")
+        _merge_codex_config(gw, aliases, _helper_program_args(installed, "token"), stamp)
+        clients.append("codex")
+    else:
+        _log("==> Skipping Codex (no tested Responses route selected)")
     if auth_mode == "org-sso":
         login = f"aws sso login --profile {cfg['awsProfile']}"
     else:
         login = "scripts\\llmgw-login.ps1" if os.name == "nt" else "scripts/llmgw-login.sh"
     hc = "scripts\\healthcheck.ps1" if os.name == "nt" else "scripts/healthcheck.sh"
     _log(f"\nDone. Next steps:\n  1. {login}\n"
-         "  2. Run claude or codex - the key helper fetches your virtual key automatically.\n"
+         f"  2. Run {' or '.join(clients)} - the key helper fetches your virtual key automatically.\n"
          f"  3. Verify with {hc}")
 
 
@@ -861,6 +898,7 @@ if __name__ == "__main__":
 **Launchers must resolve their own real path** so they run from any cwd (including a `~/.local/bin` symlink) — do **not** hardcode the repo directory:
 
 ```bash
+#!/usr/bin/env bash
 # scripts/get-gateway-token.sh (macOS/Linux). Contract: stdout = token only.
 set -euo pipefail
 SOURCE="${BASH_SOURCE[0]:-$0}"
@@ -920,7 +958,7 @@ Claude Code / Codex Windows helper when PowerShell execution policy is restricti
 "apiKeyHelper": "\"C:\\Program Files\\Python312\\python.exe\" \"C:\\Users\\<user>\\.llm-gateway\\gateway_auth.py\" token"
 ```
 
-**Register the AgentCore Web Search MCP on the client** (registering it server-side in LiteLLM does not auto-enable it):
+**For a selected Claude route, register the AgentCore Web Search MCP on the client** (registering it server-side in LiteLLM does not auto-enable it):
 
 ```bash
 claude mcp add-json websearch '{
@@ -937,7 +975,7 @@ Avoid `sed`, `chmod`, bash here-docs, and Unix-only paths anywhere in the client
 
 ## 2. `scripts/setup-developer.sh` / `.ps1` — one-shot onboarding (thin wrappers)
 
-**All derivation/merge logic lives in `gateway_auth.py setup` (§1A) — one cross-platform implementation.** The setup scripts are thin launchers, so the merge rules can never drift between the macOS/Linux and Windows paths (drift is exactly what would re-create the overwrite incident below on the OS nobody tested). The zero-touch contract is unchanged: read `outputs.json` (`cdk deploy --outputs-file outputs.json`) and derive everything; env vars are **overrides only** (`GATEWAY_URL` or `ALB_DNS`+`GATEWAY_SCHEME`, `TOKEN_SERVICE_URL`, `SSO_START_URL`/`SSO_ACCOUNT_ID`/`SSO_ROLE_NAME`, `AWS_PROFILE_NAME`). The skill agent runs it automatically right after deploy (Phase 5) — **on a Windows operator machine run the `.ps1`** (or `python scripts\gateway_auth.py setup`); the `.sh` requires bash (WSL/Git Bash).
+**Both launchers run the same `gateway_auth.py setup` (§1A).** On the operator machine, run it during Phase 5 after recording the verified client roles in `litellm.modelAliases`. On a developer machine, unpack the team archive and run it there. Endpoints come from the appropriate `outputs.json`; override `GATEWAY_URL` (or `ALB_DNS`+`GATEWAY_SCHEME`), `TOKEN_SERVICE_URL`, `SSO_START_URL`, or `AWS_PROFILE_NAME` as needed. On Windows run the `.ps1` (or `py -3 scripts\gateway_auth.py setup`).
 
 > ⚠️ **Merge, don't overwrite (real-deploy incident).** An earlier revision rendered the templates with `sed` and wrote them with `>` — one run wiped the user's existing `~/.claude/settings.json` hooks/plugins and `~/.codex/config.toml` project-trust sections (recovered only thanks to another tool's own backups). These are **shared personal config files**: JSON is handled load → update only our keys (`env`, `apiKeyHelper`, `permissions.deny`) → save; TOML replaces only the `[model_providers.llm-gateway]` block; both are backed up to `*.llmgw-backup-<timestamp>` on every run. The rules are enforced in `_merge_claude_settings` / `_merge_codex_config` (§1A) — the **only** place they exist. Never regress to template-overwrite, and never re-implement the merge (or any `config.toml`/`settings.json` parsing) in shell. Two reasons, both from real incidents: (1) the Windows copy drifts; (2) **BSD tools ≠ GNU tools** — a macOS-side helper that used `grep`/`sed` with `\s` to scrape the `model =` line silently corrupted the value into the literal text `model = "openai.gpt-5.6-sol` (BSD `grep`/`sed` do not support `\s`), which then fed a garbage model id downstream. Config parsing belongs in the one cross-platform Python core, never in per-OS shell.
 
@@ -973,18 +1011,18 @@ What `setup` performs (implemented once, in Python — §1A):
 
 | Target | Action |
 |---|---|
-| `~/.llm-gateway/config.json` | `authMode` (auto-detected from the outputs) + gateway/token URLs (+ Cognito endpoints or `awsProfile`) — user-only perms (POSIX `0600` / Windows `icacls`) |
+| `~/.llm-gateway/config.json` | `authMode`, `modelAliases`, gateway/token URLs and Cognito endpoints or `awsProfile` — user-only perms (POSIX `0600` / Windows `icacls`) |
 | `~/.llm-gateway/gateway_auth.py` | a **copy of the core itself** — the stable, repo-independent helper path the Windows client config points at |
 | `~/.llm-gateway/env` | URLs only, no secrets — still read by the legacy POSIX `.sh` helpers |
 | `~/.llm-gateway/get-mcp-headers.sh` | (POSIX only) one-line `mcp-headers` launcher for the MCP `headersHelper` |
-| `~/.claude/settings.json` | **merge**: gateway URL · **all four model aliases** (omitting Fable hides that tier from `/model`) · `apiKeyHelper` (OS-appropriate command) · `permissions.deny: ["WebSearch"]` — **removes direct-Bedrock remnants** (`CLAUDE_CODE_USE_BEDROCK`, `AWS_BEARER_TOKEN_BEDROCK`, `awsCredentialExport`, `modelOverrides`, `fallbackModel`, `availableModels`, `enforceAvailableModels`, top-level `model`) and does **NOT** touch `AWS_REGION` — backup first |
-| `~/.codex/config.toml` | **merge**: only the `[model_providers.llm-gateway]`(+`.auth`) block, plus a **force-set** (authoritative overwrite) of top-level `model`/`model_provider`/`web_search` in the top-level region — every other top-level key preserved — backup first |
-| `~/.aws/config` | (org-sso only) idempotently append `[sso-session llm-gateway]` + `[profile llm-gateway]` — never clobbers existing profiles |
+| `~/.claude/settings.json` | With a Claude role: back up, replace old tier aliases and direct-Bedrock overrides, set the gateway URL, selected default and picker entries, `apiKeyHelper` and `permissions.deny: ["WebSearch"]`. Leave `AWS_REGION` untouched. With no Claude route, leave the file alone. |
+| `~/.codex/config.toml` | With a `gpt` role: back up, replace only `[model_providers.llm-gateway]`(+`.auth`) and force top-level `model`/`model_provider`/`web_search`. With no qualified Responses route, leave the file alone. |
+| `~/.aws/config` (or `AWS_CONFIG_FILE`) | In org-sso, append a new named profile/session or reuse a profile with the team's account and role. A mismatched identity stops setup before it changes any files. Choose an unused `AWS_PROFILE_NAME` to keep both teams' profiles. |
 
 > **The AWS profile name is `llm-gateway` (named after the gateway, not a specific client).** Claude Code and Codex
 > **share a single profile** — the token helper defaults `AWS_PROFILE` to this value, and the Codex
 > `config.toml` does not specify a separate profile, so it uses the same one as-is.
-> If the SSO outputs are absent, a developer can create it directly with `aws configure sso --profile llm-gateway`.
+> If the SSO outputs are absent, a developer can create it directly with `aws configure sso --profile llm-gateway`. For a per-team bundle set `sso.roleName` alongside that team's `litellm.modelAliases` when invoking the generator. For example, a deployment whose standard permission set is `LlmGatewayUser` can export an economy bundle for `LlmGatewayEconomy` without redeploying the stack.
 
 > **WHY are #4·#5 "reference shapes", not files to copy?** They document exactly what the `setup` merge produces (our keys/block only, no secrets). The setup path never renders them with `sed` and never overwrites the target files — see the merge-don't-overwrite warning above.
 > `{REPO}` must be replaced with an absolute path so the client reliably executes the key helper's **absolute path**
@@ -1019,16 +1057,19 @@ exec python3 "$SCRIPT_DIR/gateway_auth.py" healthcheck "$@"
 
 ## 4. `templates/claude-settings.json` — Claude Code client
 
+Example for an org-sso team that approved, deployed and tested the three Claude 5.5 aliases. This is not a fallback map.
+
 ```json
 {
   "env": {
     "ANTHROPIC_BASE_URL": "{GATEWAY_URL}",
     "AWS_PROFILE": "llm-gateway",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-8",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5"
+    "ANTHROPIC_MODEL": "claude-sonnet-5-5",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"
   },
+  "availableModels": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
   "apiKeyHelper": "{REPO}/scripts/get-gateway-token.sh",
   "permissions": {
     "deny": ["WebSearch"]
@@ -1041,7 +1082,7 @@ exec python3 "$SCRIPT_DIR/gateway_auth.py" healthcheck "$@"
 >   LiteLLM converts `/v1/messages` to Bedrock Claude.
 > - `apiKeyHelper` — Claude Code runs this script just before each request to obtain the Bearer key. **No static API key.**
 > - **No `AWS_REGION`** (real incident, 2026-08-25) — the `ANTHROPIC_BASE_URL` + `apiKeyHelper` path is plain HTTP(S) and needs no client-side AWS region. `setup` deliberately does **not** write `AWS_REGION`: an earlier version pinned it to the gateway region and broke an unrelated pre-existing direct-Bedrock path on the developer's machine (403 `bedrock:InvokeModelWithResponseStream`). `AWS_PROFILE` is written **only** in `org-sso` mode (for the SigV4 token call); `cognito-native` needs neither.
-> - `ANTHROPIC_DEFAULT_*_MODEL` — match the model aliases to the names in the LiteLLM `model_list` (LiteLLMStack). **Emit all four**, including `ANTHROPIC_DEFAULT_FABLE_MODEL`: omitting the Fable var hides the Fable tier from Claude Code's `/model` picker entirely.
+> - Emit `ANTHROPIC_DEFAULT_*_MODEL` only for selected roles. Set `ANTHROPIC_MODEL` to the first selected role in the order Sonnet, Opus, Haiku, Fable; the picker lists only those selected aliases. A Haiku-only deployment starts on Haiku. Fable 5.2 (`claude-fable-5-2`) is optional: omit the role unless the account owner approved the required `aws_review` mode and its deployed route was tested with team access. The team allowlist at the gateway enforces access.
 > - `permissions.deny: ["WebSearch"]` — blocks Claude's built-in WebSearch so that search flows only through the gateway's
 >   AgentCore Web Search MCP (`websearch` server, us-east-1 gateway). The intent is to enforce governance (search traffic also passes through the gateway).
 > - **Windows**: `setup` writes `apiKeyHelper` as `"<sys.executable>" "<home>\\.llm-gateway\\gateway_auth.py" token` instead of the `.sh` path (no bash on Windows; `sys.executable` avoids the Microsoft Store `python` alias stub). ⚠️ This joined-string form is correct **only for Claude Code** (apiKeyHelper runs through a shell) — Codex's `auth.command` in §5 must instead be split into `command` (executable only) + `args` (array), because Codex spawns it without a shell.
@@ -1058,9 +1099,9 @@ exec python3 "$SCRIPT_DIR/gateway_auth.py" healthcheck "$@"
 # Auth (`cognito-native`): run `llmgw-login` once, then auth.command calls gateway_auth.py token.
 # Codex caches the key and refreshes every refresh_interval_ms.
 
-# Default model = the proven gpt-5.5. Switch to a gpt-5.6-* alias only after the
-# deployment's post-deploy Codex smoke test passed (constraints.md GPT-5.6 gate).
-model = "gpt-5.5"
+# Example only, when this team's gpt role passed the Responses and Codex tests.
+# With no qualified gpt role, setup does not install any Codex settings.
+model = "gpt-6.2-sol"
 model_provider = "llm-gateway"
 web_search = "disabled"
 
@@ -1116,16 +1157,18 @@ timeout_ms = 5000
 6. When `claude` runs, model calls go out to the gateway URL and usage shows up in the LiteLLM Admin UI (`/ui/`). Registering the `websearch` MCP (`claude mcp add-json` + `headersHelper`) makes `websearch-web-search-tool___WebSearch` available.
 7. **Windows exit-code contract**: with an invalid/absent config, `.\scripts\get-gateway-token.ps1; $LASTEXITCODE` shows a **non-zero** code (the launcher ends with `exit $LASTEXITCODE` — PS 5.1 does not propagate native exit codes otherwise), and stdout stays empty.
 8. **Loopback robustness**: during `llmgw-login`, a stray request to `http://127.0.0.1:8400/anything` gets a 404 and the login still completes when the real `/callback` arrives (the listener loops; it is not consumed by the first hit).
+9. With only a `haiku` mapping, setup writes that alias as the Claude default and sole picker entry; it removes stale Fable flags and does not create or modify Codex settings. With only a `gpt` mapping, setup configures Codex and leaves Claude settings untouched. A missing/empty map is an error. Repeat these checks from the zip with no operator config available.
 
 ---
 
 ## 6. Post-deploy onboarding HTML (`scripts/gen-onboarding.py`)
 
-After a successful deploy, produce **two self-contained HTML docs** from the cdk outputs — this is the Phase 6 final deliverable and **replaces the old inline markdown guide**. Golden sources live in `shared/patterns/onboarding/`; emit them into the generated app as `templates/onboarding/*.html.tmpl` + `scripts/gen-onboarding.py`.
+After a successful deploy, generate two HTML docs and a developer archive. Copy the two templates in `shared/patterns/onboarding/` to `templates/onboarding/`, and `gen-onboarding.py` plus `onboarding_models.py` to `scripts/` alongside the client core and launchers. Only publish aliases whose live calls succeeded under the target team's policy. If teams differ, generate a bundle per team's selection or use the tested intersection.
 
 | File | Audience | Contents | Secrets |
 |------|----------|----------|---------|
-| `developer-setup.html` | every developer (shareable) | **script-first**: run `setup-developer.sh`/`.ps1` (one-shot merge of Claude Code + Codex config, with backups), login, (http) plaintext/SG-allowlist notice, web search MCP register command, verify via `healthcheck.sh`/`.ps1`; the merged JSON/TOML appears only as a reference appendix — never as hand-edit instructions | **none** |
+| `developer-setup.html` | target team's developers | Run setup, log in, verify access. The guide lists only this team's selected model aliases and shows the settings for the enabled clients. | **none** |
+| `developer-bundle.zip` | deliver this to the target team | Developer HTML, required client scripts, and public `outputs.json` with the team's alias map and endpoint/SSO fields | **none** |
 | `admin-onboarding.html` | the deploying operator ONLY | endpoints, identity, real secret values, password-change, developer on/offboarding | master key, Langfuse pw |
 
 ```bash
@@ -1134,10 +1177,10 @@ python scripts/gen-onboarding.py --outputs outputs.json --config config/dev.json
     --templates templates/onboarding --out-dir onboarding [--fetch-secrets]
 ```
 
-- `developer-setup.html` → hand to developers (no admin secrets; virtual keys come from login).
+- `onboarding/developer-bundle.zip` → distribute the archive. Developers extract it, open `developer-setup.html`, and run the platform's setup launcher from the extracted directory. Its `outputs.json` holds `DeveloperOnboarding.ModelAliases`; it never includes `config/dev.json` or the raw CDK outputs.
 - `admin-onboarding.html` → **operator only**; written `0600`, embeds the master key. Add `onboarding/admin-onboarding.html` to `.gitignore` — never commit/share.
 
-**How it works**: the generator reads `outputs.json` + `config/dev.json`, **strips** `<!--IF authMode=…-->` / `<!--IF certMode=…-->` / `<!--IF langfuse=on-->` blocks that do not match the deploy, then replaces `{{TOKEN}}`s. A `cognito-native` + `acm` deploy yields a doc with only the cognito-native + acm instructions (org-sso / http blocks removed).
+**How it works**: the generator reads `outputs.json` + `config/dev.json`. It keeps the auth, certificate, Langfuse and client sections that match the deployment, then fills `{{TOKEN}}`s. A Claude-only selection has no Codex instructions; a GPT-only selection has no Claude settings or Claude MCP step.
 
 **Token → source (abridged):**
 
@@ -1147,9 +1190,9 @@ python scripts/gen-onboarding.py --outputs outputs.json --config config/dev.json
 | `{{TOKEN_SERVICE_URL}}`, `{{ADMIN_UI_URL}}` | outputs `TokenServiceUrl`, `AdminUiUrl` |
 | `{{COGNITO_*}}` | AuthStack cognito-native outputs |
 | `{{SSO_*}}` | AuthStack org-sso outputs |
-| `{{TOKEN_CMD}}` / `{{TOKEN_CMD_WIN}}`, `{{MCP_HEADERS_CMD}}` / `{{MCP_HEADERS_CMD_WIN}}` | POSIX launcher paths / Windows `py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" …` forms (the copy `setup` installs) |
+| `{{TOKEN_CMD}}` / `{{TOKEN_CMD_WIN}}`, `{{MCP_HEADERS_CMD}}` / `{{MCP_HEADERS_CMD_WIN}}` | OS-specific launcher and MCP helper commands |
 | `{{MASTER_KEY}}` / `{{MASTER_KEY_SECRET}}` | `config.litellm.masterKey` / outputs `MasterKeySecretArn` (admin doc only) |
 | `{{LANGFUSE_ADMIN_PW}}` | `config.langfuse.adminPassword` or `--fetch-secrets` (Secrets Manager) |
-| `{{OPUS}}/{{SONNET}}/{{HAIKU}}/{{FABLE}}/{{GPT}}` | `config.litellm.modelAliases` (fallback to current defaults) |
+| `{{MODEL_LIST}}`, `{{CLAUDE_SETTINGS}}`, `{{GPT}}` / `{{GPT_TOML}}` | `config.litellm.modelAliases` only; omitted roles produce no client field or instruction |
 
 > **Acceptance**: `developer-setup.html` MUST NOT contain the master key; `admin-onboarding.html` MUST be user-only — `0600` on POSIX, **`icacls /inheritance:r /grant:r <user>:F` on Windows** (chmod is a no-op there; the generator applies both); no `{{…}}` tokens or `<!--IF…-->` markers may remain in either output. (base URL is the ALB/gateway URL — CloudFront is removed; see `shared/reference/constraints.md`.)

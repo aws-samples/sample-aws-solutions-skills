@@ -20,7 +20,7 @@ no `*.cloudfront.net` default domain, no self-signed mode, no SSM tunnel, and no
 | Domain? | **None.** No Route53 hosted zone → `certMode: http` (public ALB, HTTP:80, SG-restricted) |
 | Allowed source CIDRs? | The office NAT egress range `203.0.113.0/24` → `albIngressCidrs` (required — the SG allowlist is the only access control in http mode) |
 | Plaintext acknowledgement? | **Yes, acknowledged at GATE 1**: the virtual key + prompts travel unencrypted; acceptable for a short-lived evaluation from the office range only |
-| Models? | Claude Sonnet/Haiku only. No tiering needed (everyone identical) |
+| Models? | Claude Sonnet 5.5 and Haiku 5.5 only, assuming the account offers both. Everyone gets the same two aliases. |
 | Observability? | CloudWatch is enough → **Langfuse OFF** (it would require `certMode='acm'` anyway; minimize service surface/cost) |
 | Region/account? | `us-east-2`. No us-east-1 edge stack (CloudFront removed); AgentCore/Mantle stay us-east-1 if enabled |
 | MCP tools? | Optional at the evaluation stage — when on, the us-east-1 AgentCore Web Search Tool (built-in connector, no API key needed); when off, omit `mcp_servers.websearch` |
@@ -38,6 +38,7 @@ no `*.cloudfront.net` default domain, no self-signed mode, no SSM tunnel, and no
   "network": { "vpcCidr": "10.0.0.0/16", "maxAzs": 2, "natGateways": 1 },
   "data": { "minCapacityAcu": 0.5, "maxCapacityAcu": 4, "engineVersion": "15.15" },
   "litellm": {
+    "modelAliases": { "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5" },
     "certMode": "http",
     "domainName": "",
     "hostedZoneId": "",
@@ -110,14 +111,14 @@ Because `enableLangfuse: false` (and no CDN stack exists), the deploy is:
 Network → Data → Guardrail → LiteLLM(public HTTP ALB, SG-restricted) → (Langfuse skipped) → Auth → Observability
 ```
 
-(Add AgentCoreGateway + MantleNetwork + MantlePeeringRoutes if web search / GPT-5.x are enabled — see `decision-tree.md` §6–§7.)
+(Web search adds AgentCoreGateway; enabling GPT adds MantleNetwork and MantlePeeringRoutes. Neither is required for this Claude-only PoC.)
 
 | Stack | Domain-less PoC output |
 |---|---|
 | NetworkStack | VPC, 2 AZ, **1 NAT**, VPC endpoints |
 | DataStack | Aurora Serverless v2 (0.5–4 ACU), LiteLLM DB secret (no Langfuse DB/db-init) |
 | GuardrailStack | Bedrock Guardrail (kept on — content/PII protection maintained even in a minimal deploy) |
-| LiteLLMStack | Fargate 1 task, internet-facing ALB(HTTP:80, SG = `albIngressCidrs`, `idleTimeout=900s`) + internal ALB(4000). Task Role: Claude SigV4 + Mantle Bearer (runtime-minted `BEDROCK_MANTLE_API_KEY`) |
+| LiteLLMStack | Fargate 1 task, internet-facing ALB(HTTP:80, SG = `albIngressCidrs`, `idleTimeout=900s`) + internal ALB(4000). Task Role invokes the two selected Claude profiles with SigV4. |
 | ~~LangfuseStack~~ | **None** (`enableLangfuse: false`; would require `certMode='acm'`) |
 | AuthStack | API GW(IAM) + Token Lambda (STANDARD single tier) + DynamoDB |
 | ObservabilityStack | CloudWatch usage dashboard (tokens by model/team, spend, latency, per-user + hourly Logs Insights, ALB requests/5xx; Langfuse link disabled) |
@@ -163,7 +164,8 @@ first check that their egress IP is inside `albIngressCidrs`.
 - `npx cdk synth --all` passes (LangfuseStack is not in the synthesis list; no CdnStack exists).
 - The `GatewayUrl` output is `http://<alb-dns>`; from an allowlisted IP,
   `curl http://<alb-dns>/health/liveliness` returns 200 — from any other IP the connection times out (SG).
-- A 120s+ completion (Opus/Fable extended thinking) does **not** 504 — the ALB `idleTimeout` (900s) governs it, and
+- Confirm both profiles with `aws bedrock list-inference-profiles --region us-east-2`; verify a successful request and nonzero spend for each alias. The Claude client uses Sonnet by default and offers Haiku. No GPT, Opus, or Fable alias appears in onboarding.
+- A 120s+ completion on an enabled model does **not** 504 — the ALB `idleTimeout` (900s) governs it, and
   there is no CloudFront 120s ceiling.
 - `enableLangfuse=true` with this `certMode` fails schema validation (Langfuse requires `acm`).
 - `healthcheck.sh` (endpoints auto-resolved from `~/.llm-gateway/env`) issues a key + `/health/liveliness` 200.

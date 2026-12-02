@@ -140,7 +140,7 @@ jq --version   >/dev/null 2>&1 && echo "✅ jq: $(jq --version)"       || echo "
 | **Target AWS account** | One account for the gateway (all platform stacks). AgentCore Web Search and Mantle pin to **us-east-1** regardless of the gateway region — the same account, a second region. (CloudFront/CDN is removed — the ALB is the edge with a regional ACM cert in `config.awsRegion`.) |
 | **IAM permissions to deploy** | Broad enough to create the platform stacks: VPC/networking, Aurora Serverless v2, ECS Fargate + ALB, Secrets Manager, IAM roles/policies, API Gateway, Lambda, ACM (regional) (+ Route53 if `certMode='acm'` with a CDK-issued cert), `BedrockAgentCore::Gateway`/`GatewayTarget`, EC2 VPC peering, Route53 PHZ, `sso-admin`/`identitystore` (if driving SSO provisioning from the CLI). Administrator access on a **sandbox/dev** account is the simplest path; for a shared/prod account, scope a deploy role instead. |
 | **CDK bootstrap** | Must be able to run `cdk bootstrap` in **both** the gateway region and us-east-1 (Hard Constraint #2). If either region was bootstrapped by another team/tool with a different qualifier, plan for a custom `--qualifier` — see `constraints.md` → Bootstrap. |
-| **Bedrock model access** | Request/enable model access for the Claude models you intend to route (Bedrock console → **Model access**) in the **gateway region**, and for the GPT-5.x (Mantle) models in **us-east-1**. Mantle models are AWS Marketplace offerings — the *account* must be able to subscribe (first call auto-subscribes; see Phase 5 Mantle warm-up), so don't run this in an account with Marketplace purchasing restricted. |
+| **Bedrock model access** | For Claude Opus, Sonnet, or Haiku 5.5, run `aws bedrock list-inference-profiles --region <gateway-region>` and choose profiles permitted by your residency policy. Optional Fable 5.2 also requires the account owner's `aws_review` opt-in. For GPT-6.2 Sol/Astra or optional GPT-6.1 Terra/GPT-6 Luna, confirm the account's exact IDs via authenticated Mantle `GET /v1/models` in **us-east-1**. Confirm the necessary AWS Marketplace subscription or permission to subscribe. See the [catalog](aws-services.md). |
 | **Service quotas** | Default quotas are normally sufficient for a first deploy (VPCs, EIPs, Fargate tasks). If the account already runs other workloads, sanity-check VPC/EIP-per-region quotas before adding this stack's Network stack. |
 
 ## 3. Developer identity — `org-sso` (IdC organization instance) or `cognito-native`
@@ -199,7 +199,7 @@ Only relevant if you plan to answer "yes" to the Phase 1 Observability question.
 - [ ] `node -v` → 18.x/20.x, `cdk --version` → v2, `aws --version` → v2
 - [ ] `aws sts get-caller-identity` resolves to the intended target account
 - [ ] Deploy credentials can create VPC/ECS/RDS/Lambda/APIGW/ALB/ACM/IAM resources
-- [ ] Bedrock model access enabled for target Claude models (gateway region) + GPT-5.x (us-east-1)
+- [ ] Selected Claude profiles are available in the gateway region; selected GPT IDs appear in the account's us-east-1 Mantle catalog (when GPT is requested)
 - [ ] Account can subscribe to AWS Marketplace (needed for Mantle's first-call auto-subscribe)
 - [ ] IdC is enabled; identity source known; at least one group/user available to assign
 - [ ] (`certMode=acm` only) domain ready — an existing regional ACM ARN, or a Route53 hosted zone (CDK issues the cert in `config.awsRegion`); (both modes) the source CIDRs for `litellm.albIngressCidrs` are known

@@ -61,19 +61,17 @@ The general mechanism: **map each team's authorization unit → its own LiteLLM 
 
 ## 4. Which models? → LiteLLM model_list + constants
 
-- Claude family via `bedrock/` (Anthropic Messages/Converse) — Guardrail-compatible, tokenless SigV4.
-- GPT family via `bedrock_mantle/` (OpenAI Responses route) — **NOT** Guardrail-compatible (Bedrock Guardrails are bedrock-runtime only), and **NOT SigV4**: needs a runtime-minted Bearer token in `BEDROCK_MANTLE_API_KEY` (see `constraints.md` → "LiteLLM image + Mantle Bearer-token auth").
-- **GPT tiers = `gpt-5.6-sol` (flagship coding/agentic, 1M context) / `gpt-5.6-terra` (balanced) / `gpt-5.6-luna` (economy/latency) / `gpt-5.5` (proven flagship) / `gpt-5.4` (proven economy)** — all `bedrock_mantle/`, all through the same us-east-1 peering path. ⛔ **Any `gpt-5.6-*` alias carries a mandatory post-deploy Codex smoke test** (real-deploy incident history + open Codex-CLI issues — multi-turn tool-using session, `web_search="disabled"`) before Phase 6 onboarding; keep `gpt-5.5`/`gpt-5.4` offered as the fallback pair. See `constraints.md` → the GPT-5.6 gate. Before wiring `gpt-5.5`/`gpt-5.4` into the active model_list as that fallback pair, confirm both actually have inference profiles in this account/region (`aws bedrock list-inference-profiles`) — do not assume they exist just because they're documented as the standard fallback.
-- Always verify the exact model IDs / regional availability with **AWS Knowledge MCP** and `aws bedrock list-inference-profiles` before emitting `lib/config/constants.ts` (model IDs are volatile — never hard-code blindly). **Do not assume a `us.` prefix** — recent (2026) Claude models (Opus 4.8, Sonnet 5, Haiku 4.5, Fable 5) are `global.`-only; a `us.` id returns `The provided model identifier is invalid.`
-- **Fable/Mythos-class models** (e.g. `claude-fable-5`) require the account data-retention mode `provider_data_share` set **per region** (Bedrock control-plane REST API) — a GATE-1 approval item (30-day Anthropic retention + human review). See `constraints.md`.
-- **Claude Code client**: emit **all four** `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL` vars — omitting the Fable var hides the Fable tier from the `/model` picker.
+- **Claude**: start with Opus, Sonnet, and Haiku 5.5. Use `aws bedrock list-inference-profiles --region <gateway-region>` to find each selected profile, check its destinations against the residency policy, and test it through the gateway. Use `bedrock/<returned-profile-id>` with Task Role SigV4 and Bedrock Guardrails. Fable 5.2 is optional: include it only after the account owner approves and enables the required `aws_review` mode in the applicable region.
+- **GPT**: check the authenticated Mantle `GET /v1/models` in us-east-1 for the exact IDs. The newest choices are `bedrock_mantle/openai.gpt-6.2-sol` and `bedrock_mantle/openai.gpt-6.2-astra`; GPT-6.1 Terra and GPT-6 Luna are optional. This gateway calls Mantle's `/openai/v1/responses` with a runtime-minted Bearer token. Bedrock Runtime Guardrails do not cover this path.
+- Before onboarding, exercise **each selected GPT alias** with a multi-turn Codex session that calls a tool and consumes its result (`web_search="disabled"`). Verify the test key/team records nonzero spend for every active model. On `v1.110.2`, GPT-6.2 needs the supplemental pricing catalog described in [aws-services.md](aws-services.md) and [litellm-gateway.md](../patterns/litellm-gateway.md).
+- Set client choices in `config.litellm.modelAliases` by role (`opus`, `sonnet`, `haiku`, optional `fable`, `gpt`). Distribute only tested aliases in the team's allowlist. If a team lacks an eligible GPT alias, omit Codex setup; do not substitute another model automatically.
 
 ## 5. Region (config-driven)
 
 - The gateway **platform region is `config.awsRegion`** (top-level config key, authoritative). `bin/app.ts` resolves `config.awsRegion ?? process.env.CDK_DEFAULT_REGION ?? AWS_REGION`. **No need to edit `constants.ts`** to change region.
 - **Pinned to us-east-1** regardless of `awsRegion`: `AgentCoreGatewayStack` (Web Search GA region) and `MantleNetworkStack` (Mantle home region). There is **no CdnStack** (CloudFront removed) — the ALB is the edge, and its ACM cert (acm mode) is **regional** (`config.awsRegion`), not a us-east-1 CloudFront viewer cert. There is no AWS WAF.
 - **Bootstrap both** the gateway region and us-east-1: `cdk bootstrap aws://<acct>/<awsRegion> aws://<acct>/us-east-1`.
-- Confirm Claude model access in `awsRegion` and GPT-5.x (Mantle) + Web Search access in us-east-1 (verify via MCP).
+- Confirm Claude model access in `awsRegion`; when enabled, confirm Mantle and Web Search access in us-east-1.
 
 ## 6. Web search? → AgentCore Web Search Tool
 
@@ -84,7 +82,7 @@ The general mechanism: **map each team's authorization unit → its own LiteLLM 
 
 > `config.agentcore`: `webSearchRegion` (us-east-1), `gatewayName` (no underscore), optional `domainDenyList`.
 
-## 7. Mantle (GPT-5.x) reachability → cross-region VPC peering
+## 7. Mantle reachability → cross-region VPC peering
 
 If any `bedrock_mantle/` model is offered, deploy `MantleNetworkStack` (us-east-1) + `MantlePeeringRoutesStack` (primary region) so mantle is reached privately in Virginia. `config.mantle`: `region` (us-east-1), `peerVpcCidr` (non-overlapping with `network.vpcCidr`), `enablePrivateEndpoint`. Set LiteLLM GPT models' `aws_region_name=us-east-1` and inject env `BEDROCK_MANTLE_REGION=us-east-1` + `BEDROCK_MANTLE_API_BASE=https://bedrock-mantle.us-east-1.api.aws` (the vars `bedrock_mantle` actually reads; `MANTLE_REGION` is NOT consumed). See `shared/patterns/mantle-peering.md`. If no GPT models are offered, omit both stacks.
 

@@ -4,18 +4,18 @@ templates in shared/patterns/onboarding/, with fixed SAMPLE values.
 
 WHY: the preview HTMLs are generated artifacts. Editing them by hand drifts
 from the templates on every template change — instead, re-run this script
-whenever `developer-setup.html.tmpl` / `admin-onboarding.html.tmpl` /
-`gen-onboarding.py` change:
+whenever the onboarding templates, generator, or shared model-selection module change:
 
     python3 docs/onboarding-preview/regen-preview.py
 
 SHOWCASE MODE: unlike a real deploy (where gen-onboarding.py strips the
 conditional blocks that do not match the deploy's authMode/certMode), the
-preview keeps ALL conditional blocks so a reader sees the org-sso AND
-cognito-native AND http-mode instructions in one document. Every value below
+preview shows both auth modes and the HTTP notice. Its enabled clients and
+model examples still follow SAMPLE_CONFIG.litellm.modelAliases. Every value below
 is an obviously-fake sample — no real endpoint, account id, or secret.
 """
 import importlib.util
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent                      # docs/onboarding-preview/
@@ -23,6 +23,7 @@ SKILL_ROOT = HERE.parent.parent                             # llm-gateway-govern
 GEN_PATH = SKILL_ROOT / "shared" / "patterns" / "onboarding" / "gen-onboarding.py"
 TPL_DIR = SKILL_ROOT / "shared" / "patterns" / "onboarding"
 
+sys.path.insert(0, str(TPL_DIR))  # onboarding_models.py normally sits beside the generated scripts
 spec = importlib.util.spec_from_file_location("gen_onboarding", GEN_PATH)
 gen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gen)
@@ -62,21 +63,23 @@ SAMPLE_CONFIG = {
     "authMode": "cognito-native",
     "enableLangfuse": True,
     "projectPrefix": "llmgw",
-    "litellm": {"certMode": "acm", "masterKey": "sk-Xy9EXAMPLEmasterKEYdoNOTshare"},
+    "litellm": {"certMode": "acm", "masterKey": "sk-Xy9EXAMPLEmasterKEYdoNOTshare",
+                # Illustrate a team that verified these aliases; Fable is opt-in and absent.
+                "modelAliases": {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+                                 "haiku": "claude-haiku-5-5", "gpt": "gpt-6.2-sol"}},
     "langfuse": {"adminEmail": "admin@example.com", "adminPassword": "Adm1n-EXAMPLE-pw"},
 }
 
-# Showcase: keep EVERY conditional block (a real deploy keeps exactly one of each pair).
-ALL_CONDITIONS = {"authMode=org-sso", "authMode=cognito-native",
-                  "certMode=acm", "certMode=http", "langfuse=on"}
+# Showcase the auth/TLS alternatives; model/client sections still follow the sample selection.
+SHOWCASE_CONDITIONS = {"authMode=org-sso", "authMode=cognito-native", "certMode=acm", "certMode=http"}
 
 
 def main() -> None:
     flat = gen.flatten_outputs(SAMPLE_OUTPUTS)
-    tokens, _real_active = gen.build_tokens(flat, SAMPLE_CONFIG)
+    tokens, active = gen.build_tokens(flat, SAMPLE_CONFIG)
     for name in ("developer-setup", "admin-onboarding"):
         html = (TPL_DIR / f"{name}.html.tmpl").read_text(encoding="utf-8")
-        html = gen.fill(gen.strip_conditionals(html, ALL_CONDITIONS), tokens)
+        html = gen.fill(gen.strip_conditionals(html, active | SHOWCASE_CONDITIONS), tokens)
         dst = HERE / f"{name}.html"
         dst.write_text(html, encoding="utf-8")
         leftovers = [m for m in ("{{", "<!--IF", "<!--ENDIF") if m in html]

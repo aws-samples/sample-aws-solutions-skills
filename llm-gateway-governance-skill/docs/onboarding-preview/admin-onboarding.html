@@ -1,17 +1,5 @@
 <!DOCTYPE html>
-<!--
-  admin-onboarding.html.tmpl — token-ized template consumed by scripts/gen-onboarding.py.
-  OPERATOR-ONLY. Contains real secret values once filled (LiteLLM master key, Langfuse admin
-  password). The generator writes the filled file with 0600 perms and prints a "do not share/commit"
-  warning; add the output path to .gitignore.
-  Tokens: https://llmgw.example.com https://llmgw.example.com/ui/ https://abc123.execute-api.us-east-1.amazonaws.com/v1/auth/token https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#dashboards:name=llmgw-dev-dashboard https://langfuse.example.com us-east-1
-          cognito-native acm us-east-1_ABC123XYZ 1a2b3c4d5e6f7g8h9i0j llmgw-auth.auth.us-east-1.amazoncognito.com
-          https://cognito-idp.us-east-1.amazonaws.com/us-east-1_ABC123XYZ llmgw- https://d-1234567890.awsapps.com/start 111122223333 LlmGatewayUser
-          sk-Xy9EXAMPLEmasterKEYdoNOTshare llmgw-litellm-admin-key admin@example.com Adm1n-EXAMPLE-pw
-          llmgw-langfuse-admin llmgw-litellm litellm llmgw-team1
-  Conditional blocks: ..  ..
-                      ..
--->
+<!-- Operator only. The generated document contains admin credentials. -->
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
@@ -60,7 +48,7 @@
   <h1>LLM Gateway — <span class="g">관리자 온보딩</span></h1>
 
   <div class="danger">
-    🔒 <b>이 문서는 배포한 관리자 1명만 열람하세요.</b> LiteLLM 마스터 키·Langfuse 관리자 비밀번호 등 <b>전체 관리자 자격</b>이 평문으로 포함됩니다. 개발자에게 공유하거나 git에 커밋하지 마세요. 개발자에게는 <code>developer-setup.html</code>(시크릿 없음)을 배포하세요.
+    🔒 <b>이 문서는 배포한 관리자만 열람하세요.</b> 관리자 자격 증명이 평문으로 포함되어 있습니다. 개발자에게는 <code>developer-bundle.zip</code>만 전달하세요. 이 문서나 <code>config/dev.json</code>을 공유하거나 Git에 커밋하지 마세요.
   </div>
 
   <h2><span class="n">1</span> 배포 요약 (엔드포인트 · 신원)</h2>
@@ -70,11 +58,12 @@
       <tr><td>게이트웨이 URL (개발자 base URL)</td><td><b>https://llmgw.example.com</b></td></tr>
       <tr><td>LiteLLM Admin UI</td><td><b>https://llmgw.example.com/ui/</b></td></tr>
       <tr><td>Token Service</td><td class="mono">https://abc123.execute-api.us-east-1.amazonaws.com/v1/auth/token</td></tr>
+      <tr><td>이 팀의 클라이언트 / 모델 별칭</td><td>Claude Code / Codex / <code>claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, gpt-6.2-sol</code></td></tr>
       <tr><td>CloudWatch 사용량 대시보드</td><td class="mono">https://us-east-1.console.aws.amazon.com/cloudwatch/home?region=us-east-1#dashboards:name=llmgw-dev-dashboard</td></tr>
       <tr><td>Langfuse</td><td>https://langfuse.example.com</td></tr>
       <tr><td>리전 / authMode / certMode</td><td>us-east-1 / <b>cognito-native</b> / <b>acm</b></td></tr>
     </table>
-    
+
     <h3>신원 (cognito-native)</h3>
     <table>
       <tr><td>Cognito User Pool ID</td><td class="mono">us-east-1_ABC123XYZ</td></tr>
@@ -83,15 +72,15 @@
       <tr><td>Issuer</td><td class="mono">https://cognito-idp.us-east-1.amazonaws.com/us-east-1_ABC123XYZ</td></tr>
       <tr><td>Team Group Prefix</td><td><code>llmgw-</code> <span style="color:#8299b5">(이 접두어 그룹 = LiteLLM 팀)</span></td></tr>
     </table>
-    
-    
+
+
     <h3>신원 (org-sso)</h3>
     <table>
       <tr><td>SSO Start URL</td><td class="mono">https://d-1234567890.awsapps.com/start</td></tr>
       <tr><td>Account ID</td><td class="mono">111122223333</td></tr>
       <tr><td>Permission Set / Role</td><td class="mono">LlmGatewayUser</td></tr>
     </table>
-    
+
   </div>
 
   <h2><span class="n">2</span> 시크릿 (실제값 — 취급 주의)</h2>
@@ -112,46 +101,46 @@
   --secret-id llmgw-litellm-admin-key --secret-string 'sk-새로운마스터키'
 aws ecs update-service --cluster llmgw-litellm --service litellm --force-new-deployment</pre>
   <div class="note">개발자 가상 키는 별도 DB 레코드라 마스터 키 회전에 영향받지 않습니다. Admin UI 재로그인만 새 키로 하면 됩니다.</div>
-  
+
   <h3>Langfuse 관리자 비밀번호</h3>
   <p>Langfuse UI 로그인 → <b>Settings → Account</b> 에서 변경이 가장 간단합니다. (초기값은 위 Secrets Manager 시드)</p>
-  
-  
+
+
   <h3>Cognito 사용자 비밀번호</h3>
   <pre><span class="c"># 관리자 강제 재설정</span>
 aws cognito-idp admin-set-user-password \
   --user-pool-id us-east-1_ABC123XYZ --username dev@example.com --password '새비밀번호' --permanent
 <span class="c"># 사용자 셀프 재설정: Hosted UI의 "Forgot password"</span></pre>
-  
+
 
   <h2><span class="n">4</span> 개발자 온보딩 (관리자 작업)</h2>
-  
+
   <h3>cognito-native — 사용자 생성 + 팀 그룹 배정</h3>
   <pre>aws cognito-idp admin-create-user --user-pool-id us-east-1_ABC123XYZ \
   --username dev@example.com --user-attributes Name=email,Value=dev@example.com \
   --desired-delivery-mediums EMAIL
 aws cognito-idp admin-add-user-to-group --user-pool-id us-east-1_ABC123XYZ \
   --username dev@example.com --group-name llmgw-team1   <span class="c"># 그룹명 = LiteLLM 팀</span></pre>
-  
-  
+
+
   <h3>org-sso — permission set 할당</h3>
   <p>IdC에서 해당 permission set을 사용자/그룹에 할당합니다. 신규 팀 = 신규 permission set + LiteLLM Admin UI 팀 설정(코드 재배포 불필요).</p>
-  
-  <p>그다음 개발자에게 <code>developer-setup.html</code> 을 전달하면 끝입니다.</p>
+
+  <p>팀의 가상 키로 위 모델 별칭을 실제 호출해 확인한 뒤 <code>developer-bundle.zip</code>을 전달하세요. 압축 파일에 개발자 가이드, 실행 스크립트, 팀에 필요한 접속 주소와 모델 별칭만 들어 있습니다. 허용 모델이 바뀌면 새 별칭으로 번들을 다시 생성하세요.</p>
 
   <h2><span class="n">5</span> 오프보딩 (접근 회수)</h2>
   <div class="card">
-    
+
     <h3>cognito-native</h3>
     <pre><span class="c"># 비활성(복구 가능) / 삭제 / 팀에서만 제거 중 택1</span>
 aws cognito-idp admin-disable-user --user-pool-id us-east-1_ABC123XYZ --username dev@example.com
 aws cognito-idp admin-delete-user  --user-pool-id us-east-1_ABC123XYZ --username dev@example.com
 aws cognito-idp admin-remove-user-from-group --user-pool-id us-east-1_ABC123XYZ --username dev@example.com --group-name llmgw-team1</pre>
-    
-    
+
+
     <h3>org-sso</h3>
     <p>IdC에서 permission set 할당을 해제합니다.</p>
-    
+
     <div class="danger">⏱ <b>즉시 차단하려면 LiteLLM Admin UI에서 해당 가상 키를 revoke 하세요.</b> 키는 DynamoDB 캐시에 TTL 동안 남아, revoke 없이는 로그인 차단 후에도 기존 키가 TTL 만료까지 동작할 수 있습니다.</div>
   </div>
 

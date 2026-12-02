@@ -1,0 +1,18 @@
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
+ARG EMULATOR_VERSION=1.0.569
+# Use the native Linux architecture (aarch64 / x86_64) and AWS's package signing key.
+RUN set -eu; \
+    url="https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator-${EMULATOR_VERSION}-1-$(uname -m).rpm"; \
+    curl -fsSL "$url" -o /tmp/emulator.rpm; \
+    curl -fsSL "$url.sig" -o /tmp/emulator.sig; \
+    curl -fsSL https://downloads.aws.com/keys/gpg/current.asc -o /tmp/aws.asc; \
+    export GNUPGHOME="$(mktemp -d)"; \
+    gpg --batch --dearmor --output /tmp/aws.gpg /tmp/aws.asc; \
+    gpg --batch --no-default-keyring --keyring /tmp/aws.gpg --status-fd 1 --verify /tmp/emulator.sig /tmp/emulator.rpm > /tmp/check; \
+    grep -Eq '^\[GNUPG:\] VALIDSIG .*98BCF336A3BE53B734E967C52E5BF49BD940F624( |$)' /tmp/check; \
+    rpm --import /tmp/aws.asc; rpm -i /tmp/emulator.rpm; \
+    rm -rf "$GNUPGHOME" /tmp/aws.asc /tmp/aws.gpg /tmp/check /tmp/emulator.sig /tmp/emulator.rpm; \
+    mkdir -p /home/emulator/.aws/emulator; chown -R 1000 /home/emulator
+ENV HOME=/home/emulator
+USER 1000
+ENTRYPOINT ["aws-emulator"]

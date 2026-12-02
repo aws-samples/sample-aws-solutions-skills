@@ -1,15 +1,5 @@
 <!DOCTYPE html>
-<!--
-  developer-setup.html.tmpl — token-ized template consumed by scripts/gen-onboarding.py.
-  Tokens: https://llmgw.example.com us-east-1 cognito-native acm claude-opus-4-8 claude-sonnet-5
-          claude-haiku-4-5 claude-fable-5 gpt-5.5 ./scripts/get-gateway-token.sh ./scripts/get-gateway-token.sh py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" token
-          ~/.llm-gateway/get-mcp-headers.sh py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" mcp-headers llmgw-login
-  Conditional blocks (stripped by the generator when the condition does not match the deploy):
-           ... 
-           ... 
-           ... 
-  Contains NO admin secrets — safe to distribute to every developer.
--->
+<!-- Developer guide: packaged only with this team's public client settings. -->
 <html lang="ko">
 <head>
 <meta charset="UTF-8">
@@ -23,13 +13,14 @@
     background:radial-gradient(900px 600px at 12% 4%,rgba(139,92,246,.22),transparent 60%),
       radial-gradient(820px 560px at 90% 10%,rgba(59,130,246,.18),transparent 60%),
       linear-gradient(160deg,#0a1020,#0e1830 60%,#0a1222);min-height:100vh}
-  .wrap{max-width:920px;margin:0 auto;padding:40px 26px 80px}
+  .wrap{max-width:920px;margin:0 auto;padding:40px 26px 80px;counter-reset:step}
   .kicker{display:inline-block;font-size:12px;letter-spacing:.16em;text-transform:uppercase;font-weight:800;
     padding:5px 13px;border-radius:30px;color:#0c1020;background:var(--grad)}
   h1{font-size:36px;margin:14px 0 6px;font-weight:900;letter-spacing:-.5px}
   h1 .g{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
   .lead{font-size:17px;color:#cbdaee;margin:0 0 8px}
-  h2{font-size:22px;margin:34px 0 12px;font-weight:800;color:#fff;display:flex;align-items:center;gap:10px}
+  h2{font-size:22px;margin:34px 0 12px;font-weight:800;color:#fff;display:flex;align-items:center;gap:10px;counter-increment:step}
+  h2 .n::before{content:counter(step)}
   h2 .n{flex-shrink:0;width:30px;height:30px;border-radius:9px;background:var(--grad);color:#0c1020;font-weight:900;
     display:flex;align-items:center;justify-content:center;font-size:15px}
   p{margin:8px 0;color:#cbdaee}
@@ -54,55 +45,56 @@
 <div class="wrap">
   <span class="kicker">Developer Onboarding</span>
   <h1>LLM Gateway — <span class="g">개발자 설정 가이드</span></h1>
-  <p class="lead">사내 LLM 게이트웨이를 통해 <b>Claude Code</b> 와 <b>Codex</b> 에서 승인된 모델을 사용하는 방법입니다.</p>
+  <p class="lead"><b>Claude Code / Codex</b>에서 사내 게이트웨이를 통해 팀에 승인된 모델을 사용할 수 있습니다.</p>
 
   <div class="card">
     <table>
       <tr><th>항목</th><th>값</th></tr>
       <tr><td>게이트웨이 URL</td><td><b>https://llmgw.example.com</b></td></tr>
       <tr><td>리전</td><td>us-east-1</td></tr>
-      <tr><td>사용 가능 모델</td><td><code>claude-opus-4-8</code> · <code>claude-sonnet-5</code> · <code>claude-haiku-4-5</code> · <code>claude-fable-5</code> · <code>gpt-5.5</code></td></tr>
+      <tr><td>팀에 설정할 모델 별칭</td><td><code>claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, gpt-6.2-sol</code></td></tr>
       <tr><td>인증 모드 / TLS</td><td>cognito-native / acm</td></tr>
     </table>
     <div class="note">가상 키(virtual key)는 로그인 후 토큰 헬퍼가 자동 발급/회전합니다. <b>키를 직접 붙여넣지 마세요.</b> 설정 파일을 손으로 편집할 필요도 없습니다 — 아래 <b>생성된 스크립트를 실행</b>하면 모두 자동으로 구성됩니다.</div>
   </div>
 
-  <h2><span class="n">1</span> 원클릭 설정 — <code>setup-developer</code> 실행</h2>
-  <p>관리자에게 받은 온보딩 번들(게이트웨이 리포의 <code>scripts/</code> + <code>outputs.json</code>)에서 아래 한 줄을 실행합니다. <b>편집할 파일은 없습니다.</b></p>
+  <h2><span class="n"></span> 개발자 설정</h2>
+  <p>관리자에게 받은 <code>developer-bundle.zip</code>의 압축을 풀고 그 폴더에서 아래 명령을 실행하세요. <code>outputs.json</code>에 접속 주소와 팀에 승인된 모델 별칭이 들어 있습니다. macOS/Linux에서는 토큰 헬퍼가 이 폴더를 계속 사용하므로 보관할 위치에 압축을 푸세요.</p>
   <div class="note"><b>Windows 사전 준비 — Python 3 필요:</b> 실행 전에 <code>py -3 --version</code> 이 <code>Python 3.x</code> 를 출력하는지 확인하세요. 미설치라면 <code>winget install Python.Python.3.12</code> 로 설치합니다. 새 PC의 <code>python</code> 명령은 Microsoft Store 안내용 스텁(아무 출력 없이 종료)일 수 있습니다 — 이 경우에도 스크립트가 조용히 실패하지 않고 설치 안내 메시지를 출력합니다.</div>
   <pre>./scripts/setup-developer.sh          <span class="c"># Windows: .\scripts\setup-developer.ps1</span></pre>
   <p>스크립트가 자동으로 수행하는 일:</p>
   <table>
     <tr><th>대상</th><th>수행 내용</th></tr>
-    <tr><td><code>~/.claude/settings.json</code></td><td>게이트웨이 URL·리전·<b>4개 모델 별칭</b>(Fable 포함 — 빠지면 <code>/model</code> 선택기에서 해당 티어가 숨겨짐)·<code>apiKeyHelper</code>·<code>permissions.deny: ["WebSearch"]</code> 를 <b>병합</b></td></tr>
-    <tr><td><code>~/.codex/config.toml</code></td><td><code>[model_providers.llm-gateway]</code> 블록(+<code>.auth</code> 토큰 헬퍼)만 교체·병합, 기본 모델 <code>gpt-5.5</code></td></tr>
+    <tr><td><code>~/.claude/settings.json</code></td><td>게이트웨이 주소, 기본 모델과 <code>/model</code> 목록을 팀 설정에 맞춥니다. 키는 <code>apiKeyHelper</code>로 발급하고 웹 검색은 아래 MCP를 사용합니다.</td></tr>
+    <tr><td><code>~/.codex/config.toml</code></td><td>게이트웨이와 토큰 헬퍼를 등록하고 기본 모델을 <code>gpt-6.2-sol</code>로 설정합니다.</td></tr>
     <tr><td><code>~/.llm-gateway/env</code></td><td>게이트웨이·토큰 서비스 URL 저장 (비밀 없음 — 헬퍼가 참조)</td></tr>
   </table>
   <div class="note">기존 설정은 <b>병합</b>됩니다(다른 도구의 hooks/plugins 등 보존) — 실행 전 상태는 매번 <code>*.llmgw-backup-&lt;timestamp&gt;</code> 로 자동 백업됩니다.</div>
 
-  <h2><span class="n">2</span> 로그인 (가상 키 발급 준비)</h2>
-  
+  <h2><span class="n"></span> 로그인 (가상 키 발급 준비)</h2>
+
   <div class="variant">
     <div class="t">authMode: cognito-native</div>
-    <p><code>llmgw-login</code> 실행 → 브라우저에 <b>Cognito Hosted UI</b>(이메일/비밀번호)가 열립니다. 토큰이 로컬 캐시됩니다. <b>AWS CLI·자격증명 불필요.</b></p>
-    <pre>llmgw-login          <span class="c"># Windows: llmgw-login.ps1</span></pre>
+    <p>아래 명령을 실행한 뒤 브라우저에서 이메일과 비밀번호로 로그인하세요. AWS CLI나 AWS 자격 증명은 필요 없습니다. 헬퍼가 약 1시간짜리 토큰을 자동 갱신하며, 갱신 토큰이 만료되면(30일) 다시 로그인해야 합니다.</p>
+    <pre>./scripts/llmgw-login.sh          <span class="c"># Windows: .\scripts\llmgw-login.ps1</span></pre>
   </div>
-  
-  
+
+
   <div class="variant">
     <div class="t">authMode: org-sso</div>
-    <p>SSO 프로필로 로그인합니다(1단계 스크립트가 <code>llm-gateway</code> 프로필을 만들어 둡니다). 토큰 헬퍼가 SigV4로 서명합니다.</p>
+    <p>이 팀은 계정 <code>111122223333</code>의 <code>LlmGatewayUser</code> 권한 세트로 로그인합니다. 기본 프로필 이름은 <code>llm-gateway</code>입니다. 이미 다른 팀에서 이 이름을 쓴다면 <code>AWS_PROFILE_NAME</code>에 사용하지 않는 이름을 지정해 설정을 다시 실행하고, 스크립트가 출력하는 로그인 명령을 사용하세요.</p>
     <pre>aws sso login --profile llm-gateway</pre>
   </div>
-  
 
-  
-  <h2><span class="n">3</span> 게이트웨이 접속 (HTTP — PoC 전용)</h2>
+
+
+  <h2><span class="n"></span> 게이트웨이 접속 (HTTP — PoC 전용)</h2>
   <p>이 게이트웨이는 <b>HTTP(평문)</b> 로 서비스됩니다 — 가상 키와 프롬프트가 암호화 없이 전송되므로 PoC 용도로만 사용하세요. 접근은 허용된 사내 IP 대역(Security Group allowlist)에서만 가능합니다. 별도의 인증서 신뢰나 터널 설정은 필요 없습니다 — <code>https://llmgw.example.com</code> 로 바로 접속합니다.</p>
   <div class="note">접속이 안 되면 현재 네트워크의 공인 IP가 관리자에게 등록된 허용 CIDR에 포함되는지 확인하세요.</div>
-  
 
-  <h2><span class="n">4</span> 웹 검색 MCP 등록 (Claude Code)</h2>
+
+
+  <h2><span class="n"></span> 웹 검색 MCP 등록 (Claude Code)</h2>
   <p>서버 측 등록만으로는 클라이언트에서 안 보입니다. 아래 명령 한 번으로 등록하세요 — <code>headersHelper</code> 가 회전 키를 동적 주입합니다.</p>
   <pre>claude mcp add-json websearch '{
   "type": "http",
@@ -110,35 +102,45 @@
   "headersHelper": "~/.llm-gateway/get-mcp-headers.sh"
 }'
 <span class="c"># Windows에서는 headersHelper 를 다음으로 바꾸세요 (setup 이 %USERPROFILE%\.llm-gateway 에 헬퍼를 설치합니다):
-#   "headersHelper": "py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" mcp-headers"</span></pre>
+#   "headersHelper": "py -3 \"%USERPROFILE%\\.llm-gateway\\gateway_auth.py\" mcp-headers"</span></pre>
   <p>등록 후 도구 이름: <code>websearch-web-search-tool___WebSearch</code></p>
 
-  <h2><span class="n">5</span> 동작 확인 — <code>healthcheck</code> 실행</h2>
-  <pre>./scripts/healthcheck.sh          <span class="c"># Windows: .\scripts\healthcheck.ps1</span>
-<span class="c"># 토큰 발급 → https://llmgw.example.com/v1/models 호출까지 자동 검증
-# 기대: claude-opus-4-8/claude-sonnet-5/claude-haiku-4-5/claude-fable-5 + gpt-5.5 목록</span></pre>
-  <p>이제 <code>claude</code> / <code>codex</code> 실행 시 호출이 게이트웨이로 나가고, 사용량은 관리자 대시보드에 집계됩니다.</p>
 
-  <h2><span class="n">6</span> 참고 — 스크립트가 병합하는 설정 (수동 확인용)</h2>
+  <h2><span class="n"></span> 동작 확인 — <code>healthcheck</code> 실행</h2>
+  <pre>./scripts/healthcheck.sh          <span class="c"># Windows: .\scripts\healthcheck.ps1</span>
+<span class="c"># 가상 키 발급과 https://llmgw.example.com/health/liveliness 응답 확인</span></pre>
+  <p><b>Claude Code / Codex</b>에서 새 세션을 열고 짧은 질문을 보내 응답을 확인하세요. 요청이 성공하면 관리자 대시보드에 사용량이 기록됩니다.</p>
+
+  <h2><span class="n"></span> 참고 — 스크립트가 병합하는 설정 (수동 확인용)</h2>
   <p>1단계 스크립트가 병합하는 내용입니다. <b>직접 편집할 필요는 없고</b>, 문제가 생겼을 때 아래 값이 들어갔는지 확인하는 용도입니다.</p>
-  <pre><span class="c"># ~/.claude/settings.json (우리 키만 병합 — 나머지는 그대로 유지)</span>
+
+  <pre><span class="c"># ~/.claude/settings.json (Windows에서는 apiKeyHelper가 Python과 설치된 헬퍼의 절대 경로를 사용합니다.)</span>
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://llmgw.example.com",
-    "AWS_REGION": "us-east-1",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL":   "claude-opus-4-8",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL":  "claude-haiku-4-5",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL":  "claude-fable-5"
+    "ANTHROPIC_MODEL": "claude-sonnet-5-5",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5"
   },
-  "apiKeyHelper": "./scripts/get-gateway-token.sh",
-  <span class="c">// Windows: setup 이 apiKeyHelper 를 python 절대경로 형태로 기록합니다 — 예: py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" token</span>
-  "permissions": { "deny": ["WebSearch"] }
-}
+  "availableModels": [
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5"
+  ],
+  "apiKeyHelper": "&lt;absolute bundle path&gt;/scripts/get-gateway-token.sh",
+  "permissions": {
+    "deny": [
+      "WebSearch"
+    ]
+  }
+}</pre>
 
-<span class="c"># ~/.codex/config.toml (우리 provider 블록만 교체 — 다른 섹션은 그대로 유지)</span>
-model = "gpt-5.5"
+
+  <pre><span class="c"># ~/.codex/config.toml</span>
+model = "gpt-6.2-sol"
 model_provider = "llm-gateway"
+web_search = "disabled"
 
 [model_providers.llm-gateway]
 name     = "Company LLM Gateway (LiteLLM)"
@@ -146,11 +148,15 @@ base_url = "https://llmgw.example.com/v1"
 wire_api = "responses"
 
 [model_providers.llm-gateway.auth]
-command = "./scripts/get-gateway-token.sh"
+command = "&lt;absolute bundle path&gt;/scripts/get-gateway-token.sh"
+args = []
+<span class="c"># Windows: command에는 python.exe의 절대 경로, args에는 설치된 gateway_auth.py의 경로와 "token"이 들어갑니다.</span>
 refresh_interval_ms = 300000
 timeout_ms = 5000</pre>
-  <div class="note">수동으로 확인하고 싶으면: <code>curl -s https://llmgw.example.com/v1/models -H "Authorization: Bearer $(./scripts/get-gateway-token.sh)"</code><br>
-  Windows PowerShell: <code>curl.exe -s https://llmgw.example.com/v1/models -H "Authorization: Bearer $(py -3 "%USERPROFILE%\.llm-gateway\gateway_auth.py" token)"</code></div>
+
+  <div class="note">팀 키로 모델 목록을 조회하려면 아래 명령을 실행하세요. 목록에 <code>claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, gpt-6.2-sol</code>가 있어야 합니다.<br>
+  macOS/Linux: <code>curl -s https://llmgw.example.com/v1/models -H "Authorization: Bearer $(./scripts/get-gateway-token.sh)"</code><br>
+  Windows PowerShell: <code>curl.exe -s https://llmgw.example.com/v1/models -H "Authorization: Bearer $(.\scripts\get-gateway-token.ps1)"</code></div>
 
   <div class="foot">
     문제가 있으면 게이트웨이 관리자에게 문의하세요. 이 문서에는 관리자 비밀·마스터 키가 없습니다 — 가상 키는 로그인으로 자동 발급됩니다.

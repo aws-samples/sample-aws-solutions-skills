@@ -13,9 +13,9 @@ developers on a corporate-standard domain, with both prompt/trace auditing (Lang
 | Question | Helios Bank answer |
 |---|---|
 | Domain? | Yes. Owns the Route53 hosted zone `helios.example.com` → wants the brand URL `llmlite.helios.example.com` |
-| Models? | Claude Sonnet/Haiku/Opus + GPT-5.5/GPT-5.4 (Codex, Mantle). Standard teams get all; the economy team (interns/experimental org) gets low-cost models + a budget cap |
+| Models? | Claude Opus, Sonnet, and Haiku 5.5; GPT-6.2 Sol and Astra for Codex; optional GPT-6 Luna for the economy team. Standard teams get the qualified aliases; economy gets Haiku and qualified Luna only, with a shared $50 cap. Fable is not requested. |
 | Observability? | Regulated industry — prompt/trace auditing is mandatory → **Langfuse ON** |
-| Region/account? | Gateway `config.awsRegion = us-east-2`. AgentCore Web Search, CDN, and Mantle pinned to `us-east-1`. Bedrock access confirmed (Claude us-east-2 / GPT-5.x us-east-1) |
+| Region/account? | Gateway and Claude profiles in `us-east-2`; AgentCore Web Search and Mantle in `us-east-1`. Verify profiles with `aws bedrock list-inference-profiles` in the gateway region and Mantle IDs with authenticated `GET /v1/models` in us-east-1. |
 | MCP tools? | Web search — **AgentCore Web Search Tool** (built-in connector, us-east-1 gateway). No separate deployment/API key needed |
 | SSO? | Helios Bank has an IdC **organization** instance → `authMode="org-sso"`. Permission sets named exactly like LiteLLM teams: `LlmGatewayUser`, `LlmGatewayEconomy` (reflected in `config.sso`). *(If an org only had an IdC **account** instance or no usable org SSO, it would instead use `authMode="cognito-native"` — Cognito User Pool Groups as teams; see `account-instance-setup.md`.)* |
 
@@ -31,6 +31,10 @@ developers on a corporate-standard domain, with both prompt/trace auditing (Lang
   "network": { "vpcCidr": "10.0.0.0/16", "maxAzs": 2, "natGateways": 2 },
   "data": { "minCapacityAcu": 1, "maxCapacityAcu": 8, "engineVersion": "15.15" },
   "litellm": {
+    "modelAliases": {
+      "opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+      "haiku": "claude-haiku-5-5", "gpt": "gpt-6.2-sol"
+    },
     "certMode": "acm",
     "domainName": "llmlite.helios.example.com",
     "hostedZoneId": "Z0123456789ABCDEFGHIJ",
@@ -65,6 +69,8 @@ developers on a corporate-standard domain, with both prompt/trace auditing (Lang
 }
 ```
 
+> The example above is the **standard team's** client selection after qualification. The gateway may route more than one GPT alias; `modelAliases.gpt` selects **one** for Codex. For the economy team's developer bundle, set `sso.roleName` to `LlmGatewayEconomy` and include only `haiku: "claude-haiku-5-5"` and, if qualified, `gpt: "gpt-6-luna"`. If Luna is absent or fails qualification, omit Codex for that team.
+>
 > **WHY these values**:
 > - `certMode: "acm"` → `LiteLLMStack` provisions an **internet-facing ALB** on HTTPS:443 with a **regional** public ACM cert issued in `config.awsRegion` from the 3 Route53 zone fields (DNS-validated) + a Route53 A-record alias + an HTTP→443 redirect. CloudFront is removed — the ALB is the edge.
 > - `albIngressCidrs` → the public ALB SG allows ingress only from the corporate NAT egress ranges (a required Discovery answer; the SG allowlist is the access control — there is no AWS WAF).
@@ -86,7 +92,7 @@ Governance is implemented by the Token Lambda's unbranched IdC mapping plus Lite
 ```python
 TIER_CONFIG = {
     "LlmGatewayEconomy": {
-        "models": ["gpt-5.4", "claude-sonnet-5", "claude-haiku-4-5"],
+        "models": ["claude-haiku-5-5", "gpt-6-luna"],  # omit Luna if it did not qualify
         "max_budget": 50.0,
     }
 }  # Optional first-create seed. Permission set name == team_alias; no branching.
@@ -135,6 +141,7 @@ cdk deploy --all --outputs-file outputs.json
 ./scripts/setup-developer.sh
 ```
 
-- Standard developer: `aws sso login --profile llm-gateway` (permission set `LlmGatewayUser`) → all models.
-- Economy org: same flow but permission set/team alias `LlmGatewayEconomy` → optional first-create $50 cap + low-cost model allowlist seed.
+- Before distributing either client config, verify every active alias records nonzero spend; complete a multi-turn Codex tool call and follow-up on **each** GPT alias with a scoped test key. GPT-6.2 needs the pricing metadata in [the gateway pattern](../patterns/litellm-gateway.md) on LiteLLM `v1.110.2`.
+- Standard developer: `aws sso login --profile llm-gateway` (permission set `LlmGatewayUser`) → all qualified aliases; the example Codex default is Sol.
+- Economy org: same login flow with permission set `LlmGatewayEconomy` → Haiku and, if qualified, Luna. Verify the economy key rejects Sol and Astra.
 - Auditing: per-prompt/trace tracking in the Langfuse UI (`https://langfuse.helios.example.com`).

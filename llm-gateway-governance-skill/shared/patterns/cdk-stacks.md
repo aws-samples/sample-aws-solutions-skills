@@ -18,7 +18,7 @@
 > Core design principles:
 > - **Cross-stack coupling only via the `*Exports` interfaces (append-only)** — validated at compile time. Cross-region wiring uses `crossRegionReferences: true`.
 > - **Runtime-only wiring (LiteLLM internal URL → Token Service) references the SSM Parameter Store by "name"** (avoids deploy-time cross-refs).
-> - **Claude auth is tokenless (SigV4 Task Role); Mantle (GPT-5.x) is Bearer-token** — a short-term key is minted at runtime from the Task Role into `BEDROCK_MANTLE_API_KEY` (never `AWS_BEARER_TOKEN_BEDROCK`) by a LiteLLM callback (see `litellm-gateway.md`; the v1.98.0 route's Bearer-less SigV4 fallback is upstream-disputed and bypassed by a present Bearer). No long-term secret, no external scheduler.
+> - **Claude auth is tokenless (SigV4 Task Role); Mantle (GPT) is Bearer-token** — a short-term key is minted at runtime from the Task Role into `BEDROCK_MANTLE_API_KEY` (never `AWS_BEARER_TOKEN_BEDROCK`) by a LiteLLM callback (see `litellm-gateway.md`). No long-term secret, no external scheduler.
 > - **The region is authoritative via `config.awsRegion`** (`bin/app.ts`: `config.awsRegion ?? CDK_DEFAULT_REGION ?? AWS_REGION`). AgentCoreGateway and MantleNetwork are pinned to us-east-1.
 > - **The ALB is the public edge** (always internet-facing: acm = HTTPS:443, http = HTTP:80; SG ingress restricted to `albIngressCidrs`). A separate **internal ALB (:4000)** is kept for the Token Service. CloudFront is removed.
 
@@ -295,7 +295,13 @@ export interface ObservabilityExports {
 The type definitions for `config/dev.json`, plus a lightweight runtime validator with no external dependencies. It lets `bin/app.ts` fail-fast on an invalid config before synthesis.
 
 ```typescript
+import { MODELS } from './constants';
+
 export interface LiteLLMConfig {
+  /** Client roles for this onboarding audience. Values are active LiteLLM aliases.
+   * Optional for existing CDK configs; required when generating an onboarding bundle. */
+  readonly modelAliases?: Partial<Record<'opus' | 'sonnet' | 'haiku' | 'fable' | 'gpt', string>>;
+
   /**
    * Edge TLS strategy for the ALB (CloudFront is removed — the ALB is the edge, ALWAYS
    * internet-facing, ALWAYS SG-restricted to `albIngressCidrs`):
@@ -352,7 +358,9 @@ export function validateConfig(raw: unknown): AppConfig {
   const str = (o: Record<string, unknown>, k: string, path: string): void =>
     req(typeof o[k] === 'string', `${path}.${k} must be a string`);
 
-  // ... network / data validation omitted (same pattern) ...
+  const network = obj('network');
+  str(network, 'vpcCidr', 'network');
+  // ... remaining network / data validation omitted (same pattern) ...
 
   const litellm = obj('litellm');
   str(litellm, 'certMode', 'litellm');
@@ -362,6 +370,18 @@ export function validateConfig(raw: unknown): AppConfig {
   );
   req(Array.isArray(litellm.albIngressCidrs) && (litellm.albIngressCidrs as unknown[]).length > 0,
     'litellm.albIngressCidrs must be a non-empty array (the SG allowlist is the primary access control — captured in Discovery)');
+  if (litellm.modelAliases !== undefined) {
+    const aliases = litellm.modelAliases;
+    req(aliases !== null && typeof aliases === 'object' && !Array.isArray(aliases),
+      'litellm.modelAliases must map client roles to active aliases');
+    const roles = ['opus', 'sonnet', 'haiku', 'fable', 'gpt'];
+    const backends = new Map<string, string>(Object.values(MODELS).map(m => [m.litellmName, m.backend]));
+    const entries = Object.entries(aliases as Record<string, unknown>);
+    req(entries.length > 0 && entries.every(([role, alias]) =>
+      roles.includes(role) && typeof alias === 'string' &&
+      backends.get(alias)?.startsWith(role === 'gpt' ? 'bedrock_mantle/' : 'bedrock/')),
+      'litellm.modelAliases must map at least one client role to an active backend for that client');
+  }
   str(litellm, 'certificateArn', 'litellm');
   str(litellm, 'domainName', 'litellm');
   str(litellm, 'hostedZoneId', 'litellm');
@@ -469,25 +489,20 @@ export const SSM = {
 /**
  * Model aliases (what clients request) and backend routing (LiteLLM litellm_params.model).
  *
- * ⚠️ Backend IDs are `global.` inference profiles, NOT `us.`. Verified with
- * `aws bedrock list-inference-profiles`: recent (2026) Claude models are published
- * only as GLOBAL-type profiles — a `bedrock/us.anthropic.<id>` call fails with
- * "The provided model identifier is invalid." Always re-verify the exact profile id
- * per model in the target account/region before editing (never assume `us.`).
- * GPT-5.x (bedrock_mantle) uses Bearer-token auth (BEDROCK_MANTLE_API_KEY), not SigV4.
+ * Generate only the selected, account-available routes. Resolve the Claude profiles
+ * in the source region; these global examples are not a residency default.
+ * The same keys become the ECS *_MODEL / *_BACKEND pairs used by config.yaml.
  */
 export const MODELS = {
-  CLAUDE_OPUS:   { litellmName: 'claude-opus-4-8',   backend: 'bedrock/global.anthropic.claude-opus-4-8' },
-  CLAUDE_SONNET: { litellmName: 'claude-sonnet-5',   backend: 'bedrock/global.anthropic.claude-sonnet-5' },
-  CLAUDE_HAIKU:  { litellmName: 'claude-haiku-4-5',  backend: 'bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0' },
-  CLAUDE_FABLE:  { litellmName: 'claude-fable-5',    backend: 'bedrock/global.anthropic.claude-fable-5' }, // Mythos-class: requires provider_data_share opt-in (per region) — see constraints.md
-  // GPT-5.6 family — ⛔ requires the post-deploy Codex smoke test before onboarding (constraints.md GPT-5.6 gate)
-  GPT56_SOL:   { litellmName: 'gpt-5.6-sol',   backend: 'bedrock_mantle/openai.gpt-5.6-sol' },   // flagship coding/agentic, 1M context
-  GPT56_TERRA: { litellmName: 'gpt-5.6-terra', backend: 'bedrock_mantle/openai.gpt-5.6-terra' }, // balanced default
-  GPT56_LUNA:  { litellmName: 'gpt-5.6-luna',  backend: 'bedrock_mantle/openai.gpt-5.6-luna' },  // economy/latency tier
-  GPT55: { litellmName: 'gpt-5.5', backend: 'bedrock_mantle/openai.gpt-5.5' }, // proven flagship — fallback if a 5.6 smoke test fails
-  GPT54: { litellmName: 'gpt-5.4', backend: 'bedrock_mantle/openai.gpt-5.4' }, // proven economy tier (~2x cheaper than 5.5)
-  // All GPT entries: responses API, Bearer token auth via the mantle_token_refresh callback (see litellm-gateway.md)
+  CLAUDE_OPUS:   { litellmName: 'claude-opus-5-5',   backend: 'bedrock/global.anthropic.claude-opus-5-5' },
+  CLAUDE_SONNET: { litellmName: 'claude-sonnet-5-5', backend: 'bedrock/global.anthropic.claude-sonnet-5-5' },
+  CLAUDE_HAIKU:  { litellmName: 'claude-haiku-5-5',  backend: 'bedrock/global.anthropic.claude-haiku-5-5' },
+  GPT62_SOL:     { litellmName: 'gpt-6.2-sol',       backend: 'bedrock_mantle/openai.gpt-6.2-sol' },
+  GPT62_ASTRA:   { litellmName: 'gpt-6.2-astra',     backend: 'bedrock_mantle/openai.gpt-6.2-astra' },
+  // Optional: add only the chosen entries and their matching YAML stanzas.
+  // CLAUDE_FABLE: { litellmName: 'claude-fable-5-2', backend: 'bedrock/global.anthropic.claude-fable-5-2' }, // approved aws_review
+  // GPT61_TERRA:  { litellmName: 'gpt-6.1-terra',    backend: 'bedrock_mantle/openai.gpt-6.1-terra' },
+  // GPT6_LUNA:    { litellmName: 'gpt-6-luna',       backend: 'bedrock_mantle/openai.gpt-6-luna' },
 } as const;
 
 /** Only assumed-role principals from IAM Identity Center are accepted (org-sso mode). */
@@ -922,9 +937,9 @@ export class LiteLLMStack extends cdk.Stack implements LiteLLMExports {
         'bedrock:ConverseStream',
         'bedrock:ApplyGuardrail',
       ],
-      resources: ['*'], // dev sample; prod TODO: scope to the global. inference-profile ARNs + their unqualified foundation-model fan-out (see below / constants.ts)
+      resources: ['*'], // dev sample; prod TODO: scope to the selected inference-profile ARNs + their required foundation-model targets (see below / constants.ts)
     }));
-    // Bedrock Mantle (GPT-5.x) — Bearer-token route. IMPORTANT: the inference actions
+    // Bedrock Mantle (GPT) — Bearer-token route. IMPORTANT: the inference actions
     // are grantable only on the `project` resource type, NOT `foundation-model` (AWS's
     // managed policy AmazonBedrockMantleInferenceAccess; a foundation-model ARN is
     // rejected with AccessDenied on CreateInference). CallWithBearerToken has no
@@ -945,7 +960,7 @@ export class LiteLLMStack extends cdk.Stack implements LiteLLMExports {
       actions: ['bedrock-agentcore:InvokeGateway'],
       resources: ['*'],
     }));
-    // Bedrock Mantle (GPT-5.x) models are AWS Marketplace offerings → first-call auto-subscribe.
+    // Bedrock Mantle (GPT) models are AWS Marketplace offerings → first-call auto-subscribe.
     taskRole.addToPolicy(new iam.PolicyStatement({
       actions: ['aws-marketplace:Subscribe', 'aws-marketplace:ViewSubscriptions', 'aws-marketplace:Unsubscribe'],
       resources: ['*'],
@@ -1001,25 +1016,12 @@ export class LiteLLMStack extends cdk.Stack implements LiteLLMExports {
         // EMF namespace for the cloudwatch_usage callback — MUST match what the
         // ObservabilityStack dashboard reads (constants METRICS.NAMESPACE).
         LLMGW_METRICS_NAMESPACE: METRICS.NAMESPACE,
-        CLAUDE_OPUS_MODEL: MODELS.CLAUDE_OPUS.litellmName,
-        CLAUDE_OPUS_BACKEND: MODELS.CLAUDE_OPUS.backend,
-        CLAUDE_SONNET_MODEL: MODELS.CLAUDE_SONNET.litellmName,
-        CLAUDE_SONNET_BACKEND: MODELS.CLAUDE_SONNET.backend,
-        CLAUDE_HAIKU_MODEL: MODELS.CLAUDE_HAIKU.litellmName,
-        CLAUDE_HAIKU_BACKEND: MODELS.CLAUDE_HAIKU.backend,
-        CLAUDE_FABLE_MODEL: MODELS.CLAUDE_FABLE.litellmName,
-        CLAUDE_FABLE_BACKEND: MODELS.CLAUDE_FABLE.backend,
-        GPT56_SOL_MODEL: MODELS.GPT56_SOL.litellmName,
-        GPT56_SOL_BACKEND: MODELS.GPT56_SOL.backend,
-        GPT56_TERRA_MODEL: MODELS.GPT56_TERRA.litellmName,
-        GPT56_TERRA_BACKEND: MODELS.GPT56_TERRA.backend,
-        GPT56_LUNA_MODEL: MODELS.GPT56_LUNA.litellmName,
-        GPT56_LUNA_BACKEND: MODELS.GPT56_LUNA.backend,
-        GPT55_MODEL: MODELS.GPT55.litellmName,
-        GPT55_BACKEND: MODELS.GPT55.backend,
-        GPT54_MODEL: MODELS.GPT54.litellmName,
-        GPT54_BACKEND: MODELS.GPT54.backend,
-        // Bedrock Mantle (GPT-5.x) reached in us-east-1 over cross-region VPC peering.
+        // Emit env pairs for exactly the routes used to generate model_list.
+        ...Object.fromEntries(Object.entries(MODELS).flatMap(([key, route]) => [
+          [`${key}_MODEL`, route.litellmName],
+          [`${key}_BACKEND`, route.backend],
+        ])),
+        // Bedrock Mantle (GPT) reached in us-east-1 over cross-region VPC peering.
         // Pin via the vars the provider actually reads. MANTLE_REGION is NOT read by
         // the provider (documentation alias only). NOTE: Mantle uses a Bearer token
         // (BEDROCK_MANTLE_API_KEY), minted at runtime by the mantle_token_refresh
@@ -1077,11 +1079,10 @@ export class LiteLLMStack extends cdk.Stack implements LiteLLMExports {
     });
 
     // Auth model: Claude (bedrock/) is tokenless SigV4 via the Task Role. Bedrock
-    // Mantle (GPT-5.x) uses a Bearer token minted at runtime into
+    // Mantle (GPT) uses a Bearer token minted at runtime into
     // BEDROCK_MANTLE_API_KEY by the mantle_token_refresh callback
     // (services/litellm/callbacks/), refreshed in-process, no long-term secret
-    // and no external scheduler. (v1.98.0 added an upstream-disputed SigV4
-    // fallback on that route; a present Bearer bypasses it — keep the callback.)
+    // and no external scheduler.
     // See constraints.md "LiteLLM image + Mantle Bearer-token auth".
 
     // ---- ALB(s): the ALB is the edge now (CloudFront/CdnStack removed) --------
@@ -1222,7 +1223,7 @@ export class LiteLLMStack extends cdk.Stack implements LiteLLMExports {
 ```
 
 **WHY — gateway essentials:**
-- **Two auth models, and the distinction is the heart of the design.** Claude (`bedrock:` Converse + ApplyGuardrail) is **tokenless SigV4** via the Task Role — no key to store/rotate. Mantle (the `bedrock-mantle` actions scoped to `project/*` + `CallWithBearerToken`) authenticates with a **Bearer token**: a short-term key is minted at runtime from the same Task Role into `BEDROCK_MANTLE_API_KEY` by the `mantle_token_refresh` callback — still no long-term secret and no external scheduler (v1.98.0's Bearer-less SigV4 fallback is upstream-disputed and bypassed by a present Bearer). `bedrock-agentcore:InvokeGateway` (Web Search) is SigV4. (Mantle auto-subscribes on first call via `aws-marketplace:Subscribe`.) ⚠️ Never set `AWS_BEARER_TOKEN_BEDROCK` — boto3 would apply it to Claude too and 403 all Claude models.
+- **Two auth models, and the distinction is the heart of the design.** Claude (`bedrock:` Converse + ApplyGuardrail) is **tokenless SigV4** via the Task Role — no key to store/rotate. Mantle (the `bedrock-mantle` actions scoped to `project/*` + `CallWithBearerToken`) authenticates with a **Bearer token**: a short-term key is minted at runtime from the same Task Role into `BEDROCK_MANTLE_API_KEY` by the `mantle_token_refresh` callback — still no long-term secret and no external scheduler. `bedrock-agentcore:InvokeGateway` (Web Search) is SigV4. (Mantle auto-subscribes on first call via `aws-marketplace:Subscribe`.) ⚠️ Never set `AWS_BEARER_TOKEN_BEDROCK` — boto3 would apply it to Claude too and 403 all Claude models.
 - **The `secrets` vs `environment` distinction matters (security):**
   - `secrets` (Secrets Manager injection): `LITELLM_MASTER_KEY`, `DATABASE_PASSWORD/HOST/USER`, **and the Langfuse trace keys (`LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` from the shared `data.langfuseSharedSecret`)** — all sensitive values go through `ecs.Secret.fromSecretsManager`. Plaintext is not exposed in the task definition.
   - `environment` (plaintext): only non-sensitive values like model aliases/region/SSM names/guardrail ID/`LANGFUSE_HOST`.
@@ -1961,7 +1962,7 @@ export class ObservabilityStack extends cdk.Stack implements ObservabilityExport
     // ⚠️ SEARCH is dashboard-only — it is NOT valid in CloudWatch alarms; alarm
     // on explicit per-model metrics if alarms are added later.
     // `label` uses CloudWatch DYNAMIC LABELS (${PROP('Dim.<name>')}) so each series
-    // in the legend shows just its dimension value (e.g. "claude-fable-5") instead
+    // in the legend shows just its dimension value (e.g. "claude-fable-5-2") instead
     // of the raw SEARCH expression string (the ugly default for SEARCH results).
     const usage = (metricName: string, dim: 'Model' | 'Team', stat: string, label?: string) =>
       new cloudwatch.MathExpression({
@@ -2105,7 +2106,7 @@ export class ObservabilityStack extends cdk.Stack implements ObservabilityExport
 - **Usage data comes from EMF, not PutMetricData** — the LiteLLM container just prints one JSON line per request to stdout (litellm-gateway.md §4); the existing awslogs pipeline delivers it and CloudWatch extracts the metrics. No extra IAM, no API calls from the hot path, nothing new to deploy at runtime.
 - **`Model`/`Team` are dimensions, the user is a property.** Every distinct dimension combination is a billable custom metric; models and teams are small bounded sets, but users are unbounded. Per-user and per-hour views therefore run as **Logs Insights query widgets** over the same EMF records (`filter llmgw = "usage"`) — zero metric cost, still on the one dashboard. Their history equals the log retention (2 weeks); longer-range per-user reporting is the LiteLLM Admin UI / DB.
 - **SEARCH expressions, not synth-time dimension lists** — teams (and future models) are created at runtime, so widgets discover series dynamically. SEARCH is not valid in alarms; if alarms are added later, define explicit per-model `cloudwatch.Metric` objects.
-- **Always set a dynamic `label` on SEARCH expressions** — without one, every legend entry renders the raw expression string (`SEARCH('{...,Model} MetricName="TotalTokens"', 'Sum') claude-fable-5`). `label: "${PROP('Dim.Model')}"` (CloudWatch dynamic labels) shows just the dimension value; prefix a literal (`"p99 ${PROP('Dim.Model')}"`) when one widget graphs two stats of the same metric.
+- **Always set a dynamic `label` on SEARCH expressions** — without one, every legend entry renders the raw expression string (`SEARCH('{...,Model} MetricName="TotalTokens"', 'Sum') claude-fable-5-2`). `label: "${PROP('Dim.Model')}"` (CloudWatch dynamic labels) shows just the dimension value; prefix a literal (`"p99 ${PROP('Dim.Model')}"`) when one widget graphs two stats of the same metric.
 - **Uses the `alb.metrics.*` helpers** — pulls edge metrics directly from the ALB object (LiteLLMExports). `langfuse` is optional, so it branches with a ternary.
 - **Cross-layer mapping**: receives the exports of all three planes (LiteLLM/Auth/Langfuse) as props — including `litellm.logGroup` for the Logs Insights widgets — and gathers usage + infra onto one screen. CloudWatch (usage/infra/cost) + Langfuse (prompt/trace) split roles.
 

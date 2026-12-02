@@ -247,7 +247,7 @@ jq --version   &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo "✅ jq" || echo "⚠�
 
   <!-- ===================== TAB 3: AWS 계정 · 권한 ===================== -->
   <section class="panel" id="t3">
-    <div class="callout">게이트웨이 플랫폼 스택은 <b>한 계정</b>에 배포됩니다. <b>AgentCore Web Search</b>와 <b>Mantle(GPT-5.6 Sol/Terra/Luna · 5.5 · 5.4)</b>은 게이트웨이 리전과 무관하게 <b>us-east-1 고정</b>이라, <b>게이트웨이 리전 + us-east-1</b> 두 곳 모두 <code>cdk bootstrap</code>이 가능해야 합니다. (CloudFront는 제거됨 — ALB가 엣지, ACM은 <b>리전</b> 인증서)</div>
+    <div class="callout">게이트웨이 플랫폼 스택은 <b>한 계정</b>에 배포됩니다. <b>AgentCore Web Search</b>나 <b>Mantle(GPT-6.2 Sol/Astra)</b>를 사용하면 <b>게이트웨이 리전과 us-east-1</b> 모두에서 <code>cdk bootstrap</code>을 실행할 수 있어야 합니다. ALB용 ACM 인증서는 게이트웨이 리전에 둡니다.</div>
 
     <section class="card">
       <h2><span class="num">3</span> AWS 계정 접근 <span class="badge b-req right">필수</span></h2>
@@ -258,7 +258,7 @@ jq --version   &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo "✅ jq" || echo "⚠�
           <tr><td>대상 계정</td><td>게이트웨이용 계정 1개. sandbox/dev 계정의 Administrator가 가장 간단(공유/prod면 배포 롤을 스코프)</td></tr>
           <tr><td>배포 IAM 권한</td><td>VPC/네트워킹 · Aurora Serverless v2 · ECS Fargate + ALB · Secrets Manager · IAM 롤 · API Gateway · Lambda · <b>ACM(리전)</b> (+ 도메인 사용 시 Route53) · <code>BedrockAgentCore::Gateway</code> · EC2 VPC peering · Route53 PHZ · (SSO 프로비저닝 시 <code>sso-admin</code>/<code>identitystore</code>)</td></tr>
           <tr><td>CDK bootstrap</td><td><b>게이트웨이 리전 + us-east-1</b> 양쪽. 다른 팀이 다른 qualifier로 bootstrap했다면 커스텀 <code>--qualifier</code> 준비</td></tr>
-          <tr><td>Bedrock 모델 액세스</td><td>Claude 모델 → <b>게이트웨이 리전</b>, <b>GPT-5.6 Sol/Terra/Luna · 5.5 · 5.4</b>(Mantle) → <b>us-east-1</b> 에서 Model access 활성화</td></tr>
+          <tr><td>Bedrock 모델 액세스</td><td>Claude Opus·Sonnet·Haiku 5.5는 <b>게이트웨이 리전</b>에서 <code>aws bedrock list-inference-profiles</code>로 확인합니다. Fable 5.2를 추가하려면 계정 소유자가 <code>aws_review</code>에 동의해야 합니다. GPT-6.2 Sol/Astra(선택: GPT-6.1 Terra, GPT-6 Luna)는 <b>us-east-1</b> Mantle의 인증된 <code>GET /v1/models</code> 결과에서 확인합니다.</td></tr>
           <tr><td>AWS Marketplace</td><td>Mantle은 Marketplace 오퍼링 — 계정이 <b>구독 가능</b>해야 함(첫 호출 자동 구독). 구매 제한 계정은 부적합</td></tr>
           <tr><td>서비스 쿼터</td><td>첫 배포엔 기본 쿼터로 충분. 기존 워크로드가 많으면 VPC/EIP 쿼터 점검</td></tr>
         </tbody>
@@ -316,7 +316,7 @@ jq --version   &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo "✅ jq" || echo "⚠�
         <li>▢ <code>node -v</code> → 18/20 · <code>cdk --version</code> → v2 · <code>aws --version</code> → v2</li>
         <li>▢ <code>aws sts get-caller-identity</code> 가 의도한 대상 계정으로 resolve</li>
         <li>▢ 배포 자격증명이 VPC/ECS/RDS/Lambda/APIGW/<b>ALB/ACM</b>/IAM 생성 가능</li>
-        <li>▢ Bedrock 모델 액세스: Claude(게이트웨이 리전) + <b>GPT-5.6 Sol/Terra/Luna · 5.5 · 5.4</b>(us-east-1) 활성화</li>
+        <li>▢ 사용할 Claude 추론 프로파일(게이트웨이 리전)과 GPT 모델 ID(Mantle, us-east-1)가 계정에 표시되는지 확인</li>
         <li>▢ 계정이 AWS Marketplace 구독 가능(Mantle 첫 호출 자동 구독)</li>
         <li>▢ <b>IAM Identity Center</b>: 조직(Organization)을 쓸 수 있는지 / Linked(계정) 인스턴스인지 <b>결과만</b> 확인</li>
         <li>▢ <b>사용 가능한 도메인 유무</b> 확인 (있으면 HTTPS 공개, 없으면 도메인 없이 배포)</li>
